@@ -1393,13 +1393,9 @@ static int ch347_spi_setup(struct spi_device *spi)
 	if (spi->max_speed_hz < controller->min_speed_hz ||
 	    spi->max_speed_hz > controller->max_speed_hz)
 		return -EINVAL;
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 12, 0)
+#else
 	if (spi->max_speed_hz < master->min_speed_hz ||
 	    spi->max_speed_hz > master->max_speed_hz)
-		return -EINVAL;
-#else
-	if (spi->max_speed_hz < CH347_SPI_MIN_FREQ ||
-	    spi->max_speed_hz > CH347_SPI_MAX_FREQ)
 		return -EINVAL;
 #endif
 
@@ -1622,32 +1618,24 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 	ch34x_dev->master->flags = SPI_CONTROLLER_MUST_RX |
 				   SPI_CONTROLLER_MUST_TX;
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0)
+#else
 	ch34x_dev->master->flags = SPI_MASTER_MUST_RX | SPI_MASTER_MUST_TX;
 #endif
 
-#if LINUX_VERSION_CODE > KERNEL_VERSION(5, 0, 0)
 	ch34x_dev->master->bits_per_word_mask = SPI_BPW_MASK(8);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 11, 0)
-	ch34x_dev->master->bits_per_word_mask = SPI_BIT_MASK(8);
-#endif
 
 	if (ch34x_dev->chiptype == CHIP_CH341) {
 		ch34x_dev->master->transfer_one_message =
 			ch341_spi_transfer_one_message;
 		ch34x_dev->master->setup = ch341_spi_setup;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 12, 0)
 		ch34x_dev->master->max_speed_hz = CH341_SPI_MAX_FREQ;
 		ch34x_dev->master->min_speed_hz = CH341_SPI_MIN_FREQ;
-#endif
 	} else {
 		ch34x_dev->master->transfer_one_message =
 			ch347_spi_transfer_one_message;
 		ch34x_dev->master->setup = ch347_spi_setup;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 12, 0)
 		ch34x_dev->master->max_speed_hz = CH347_SPI_MAX_FREQ;
 		ch34x_dev->master->min_speed_hz = CH347_SPI_MIN_FREQ;
-#endif
 	}
 
 	/* Register SPI controller */
