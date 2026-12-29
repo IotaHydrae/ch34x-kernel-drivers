@@ -20,13 +20,9 @@
 #include <linux/i2c.h>
 #include <linux/gpio.h>
 #include <linux/list.h>
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 17, 0)
 #include <linux/gpio/machine.h>
-#endif
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0)
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
-#endif
 
 #define CH34X_USBDEV (&(ch34x_dev->intf->dev))
 #define DEV_ERR(d, f, ...) \

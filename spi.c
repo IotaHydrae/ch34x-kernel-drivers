@@ -905,9 +905,7 @@ static int ch341_spi_transfer_one_message(struct spi_master *ctrl,
 
 	list_for_each_entry(xfer, &msg->transfers, transfer_list) {
 		if ((xfer->tx_buf || xfer->rx_buf) && xfer->len) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0)
 			reinit_completion(&ctrl->xfer_completion);
-#endif
 			ret = ch34x_spi_transfer_one(ch34x_dev, msg->spi,
 						     xfer);
 			if (ret < 0) {
@@ -1101,9 +1099,7 @@ static int ch347_spi_transfer_one_message(struct spi_master *ctrl,
 			goto out1;
 		}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0)
 		reinit_completion(&ctrl->xfer_completion);
-#endif
 		ret = ch34x_spi_transfer_one(ch34x_dev, msg->spi, xfer);
 		if (ret < 0) {
 			dev_err(&msg->spi->dev,
@@ -1155,9 +1151,7 @@ out1:
 				goto out;
 			}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0)
 			reinit_completion(&ctrl->xfer_completion);
-#endif
 			if (list_is_last(&xfer->transfer_list,
 					 &msg->transfers)) {
 				if (xfer->cs_change)
@@ -1301,9 +1295,7 @@ out1:
 
 		list_for_each_entry(xfer, &msg->transfers, transfer_list) {
 			if ((xfer->tx_buf || xfer->rx_buf) && xfer->len) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0)
 				reinit_completion(&ctrl->xfer_completion);
-#endif
 				memcpy(xfer->rx_buf,
 				       rbuf + msg->actual_length,
 				       xfer->len);
@@ -2022,9 +2014,7 @@ static int ch9341_spi_transfer_one_message(struct spi_master *ctrl,
 			goto out;
 		}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0)
 		reinit_completion(&ctrl->xfer_completion);
-#endif
 		if (list_is_last(&xfer->transfer_list, &msg->transfers)) {
 			if (xfer->cs_change)
 				cs_stop =
