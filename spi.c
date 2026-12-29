@@ -71,9 +71,6 @@ static void hwcfg_le_to_cpu(stream_hw_cfgs *hwcfg);
 static bool spicfg_to_hwcfg(mspi_cfgs *spicfg, stream_hw_cfgs *hwcfg);
 static bool ch347spi_init(struct ch34x_device *ch34x_dev,
 			  mspi_cfgs *spicfg);
-static bool ch9341spi_init(struct ch34x_device *ch34x_dev,
-			   mspi_cfg_ch9341 *pspicfg);
-static bool ch9341spi_set_defcs(struct ch34x_device *ch34x_dev, u8 ics);
 #ifdef SPI_NORMAL_SPEED
 static bool ch347spi_change_cs(struct ch34x_device *ch34x_dev, u8 istatus);
 static bool ch347spi_set_cs(struct ch34x_device *ch34x_dev, u16 ienable_cs,
@@ -1136,10 +1133,9 @@ out1:
 	bool cs_start = true;
 	bool cs_stop = false;
 
-	if (((ch34x_dev->chiptype == CHIP_CH347T &&
-	      ch34x_dev->firmver >= 0x0341) ||
-	     (ch34x_dev->chiptype == CHIP_CH347F) ||
-	     (ch34x_dev->chiptype == CHIP_CH339W))) {
+	if ((ch34x_dev->chiptype == CHIP_CH347T &&
+	     ch34x_dev->firmver >= 0x0341) ||
+	    ch34x_dev->chiptype == CHIP_CH347F) {
 		list_for_each_entry(xfer, &msg->transfers, transfer_list) {
 			if ((xfer->tx_buf == NULL &&
 			     xfer->rx_buf == NULL) ||
@@ -1208,10 +1204,9 @@ out1:
 	int bytes_to_copy;
 	u8 *rbuf;
 
-	if (((ch34x_dev->chiptype == CHIP_CH347T &&
-	      ch34x_dev->firmver >= 0x0341) ||
-	     (ch34x_dev->chiptype == CHIP_CH347F) ||
-	     (ch34x_dev->chiptype == CHIP_CH339W))) {
+	if ((ch34x_dev->chiptype == CHIP_CH347T &&
+	     ch34x_dev->firmver >= 0x0341) ||
+	    ch34x_dev->chiptype == CHIP_CH347F) {
 		rbuf = kmalloc(CH347_SPI_MAX_BULK_SIZE, GFP_KERNEL);
 		if (!rbuf) {
 			ret = -ENOMEM;
@@ -1567,510 +1562,6 @@ exit:
 	return ret;
 }
 
-bool ch9341spi_set_defcs(struct ch34x_device *ch34x_dev, u8 ics)
-{
-	u8 *io = ch34x_dev->bulkout_buf;
-	int len, olen, i;
-	int retval;
-
-	i = 0;
-	len = 6;
-	io[i++] = USB20_CMD_SPI_CONTROL;
-	io[i++] = (u8)~USB20_CMD_SPI_CONTROL;
-	io[i++] = (u8)(len & 0xFF);
-	io[i++] = (u8)((len >> 8) & 0xFF);
-	memset(&io[i], 0x00, len);
-	io[i] = BIT(2) | ics;
-	i += len;
-	len += CH9341_CMD_HEADER;
-
-	olen = CH9341_CMD_HEADER + 1;
-	retval = ch34x_usb_transfer(ch34x_dev, CH_SPI, len, olen);
-	if (retval == olen) {
-		if (ch34x_dev->bulkin_buf[0] != USB20_CMD_SPI_CONTROL ||
-		    ch34x_dev->bulkin_buf[1] !=
-			    (u8)~USB20_CMD_SPI_CONTROL ||
-		    ch34x_dev->bulkin_buf[CH9341_CMD_HEADER] != 0) {
-			goto exit;
-		}
-		return true;
-	}
-
-exit:
-	return false;
-}
-
-bool ch9341spi_init(struct ch34x_device *ch34x_dev,
-		    mspi_cfg_ch9341 *pspicfg)
-{
-	u8 *io = ch34x_dev->bulkout_buf;
-	int len, olen, i;
-	int retval;
-
-	i = 0;
-	io[i++] = USB20_CMD_SPI_INIT;
-	io[i++] = (u8)~USB20_CMD_SPI_INIT;
-	len = sizeof(mspi_cfg_ch9341);
-	io[i++] = (u8)(len & 0xFF);
-	io[i++] = (u8)((len >> 8) & 0xFF);
-	memcpy(&io[i], pspicfg, len);
-	len += i;
-
-	olen = CH9341_CMD_HEADER + 1;
-	retval = ch34x_usb_transfer(ch34x_dev, CH_SPI, len, olen);
-	if (retval == olen) {
-		if (ch34x_dev->bulkin_buf[0] != USB20_CMD_SPI_INIT ||
-		    ch34x_dev->bulkin_buf[1] != (u8)~USB20_CMD_SPI_INIT ||
-		    ch34x_dev->bulkin_buf[CH9341_CMD_HEADER] != 0) {
-			goto exit;
-		}
-		return true;
-	}
-
-exit:
-	return false;
-}
-
-static int ch9341_spi_transfer_setup(struct ch34x_device *ch34x_dev,
-				     struct spi_transfer *first_xfer)
-{
-	int ret = 0;
-	u8 div = ch34x_dev->spicfg_ch9341.fre_div;
-
-	if ((!first_xfer->tx_buf && !first_xfer->rx_buf) ||
-	    (first_xfer->len <= 0) ||
-	    (first_xfer->len > CH34X_SPI_MAX_XFER_SIZE)) {
-		dev_err(&ch34x_dev->master->dev,
-			"%s Invalid xfer. len:%d\n", __func__,
-			first_xfer->len);
-		ret = -EPROTO;
-		goto out;
-	}
-
-	if ((first_xfer->speed_hz > 0) &&
-	    (first_xfer->speed_hz != ch34x_dev->cur_speed_hz)) {
-		ch34x_dev->cur_speed_hz = first_xfer->speed_hz;
-		ch34x_dev->spicfg_ch9341.fre_div =
-			(u32)96e6 / ch34x_dev->cur_speed_hz;
-
-		/* Init SPI interface */
-		if (ch9341spi_init(ch34x_dev, &ch34x_dev->spicfg_ch9341) ==
-		    false) {
-			ch34x_dev->spicfg_ch9341.fre_div = div;
-			DEV_ERR(CH34X_USBDEV,
-				"Failed to init SPI interface.");
-			ret = -1;
-		} else
-			ret = 0;
-	}
-out:
-	return ret;
-}
-
-static int ch9341_spi_setup(struct spi_device *spi)
-{
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	struct spi_controller *controller = spi->controller;
-	struct ch34x_device *ch34x_dev =
-		ch34x_spi_controller_to_dev(spi->controller);
-#else
-	struct spi_master *master = spi->master;
-	struct ch34x_device *ch34x_dev =
-		ch34x_spi_maser_to_dev(spi->master);
-#endif
-
-	mspi_cfg_ch9341 spicfg = { 0 };
-	int ret;
-	u8 ics;
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	if (spi->max_speed_hz < controller->min_speed_hz ||
-	    spi->max_speed_hz > controller->max_speed_hz)
-		return -EINVAL;
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 12, 0)
-	if (spi->max_speed_hz < master->min_speed_hz ||
-	    spi->max_speed_hz > master->max_speed_hz)
-		return -EINVAL;
-#else
-	if (spi->max_speed_hz < CH9341_SPI_MIN_FREQ ||
-	    spi->max_speed_hz > CH9341_SPI_MAX_FREQ)
-		return -EINVAL;
-#endif
-
-	mutex_lock(&ch34x_dev->io_mutex);
-	spicfg.mode = 0;
-	spicfg.fre_div = (u32)96e6 / spi->max_speed_hz;
-	spicfg.fill_data = 0xFF;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	if (spi_get_chipselect(spi, 0) == 0)
-		spicfg.scs_polar |= BIT(4);
-	else if (spi_get_chipselect(spi, 0) == 1)
-		spicfg.scs_polar |= BIT(5);
-	else if (spi_get_chipselect(spi, 0) == 2)
-		spicfg.scs_polar |= BIT(6);
-	else if (spi_get_chipselect(spi, 0) == 3)
-		spicfg.scs_polar |= BIT(7);
-	else {
-		ret = -EINVAL;
-		goto exit;
-	}
-#else
-	if (spi->chip_select == 0)
-		spicfg.scs_polar |= BIT(4);
-	else if (spi->chip_select == 1)
-		spicfg.scs_polar |= BIT(5);
-	else if (spi->chip_select == 2)
-		spicfg.scs_polar |= BIT(6);
-	else if (spi->chip_select == 3)
-		spicfg.scs_polar |= BIT(7);
-	else {
-		ret = -EINVAL;
-		goto exit;
-	}
-#endif
-
-	switch (spi->mode & SPI_MODE_X_MASK) {
-	case SPI_MODE_0:
-		spicfg.control |= 0 << 6;
-		break;
-	case SPI_MODE_3:
-		spicfg.control |= 3 << 6;
-		break;
-	default:
-		ret = -EINVAL;
-		goto exit;
-	}
-
-	ch34x_dev->cur_speed_hz = spi->max_speed_hz;
-
-	DEV_DBG(CH34X_USBDEV,
-		"SPI configuration, mode:%d, max_speed_hz: %d", spi->mode,
-		spi->max_speed_hz);
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	if (spi_get_chipselect(spi, 0) == 0)
-		ics = 0;
-	else if (spi_get_chipselect(spi, 0) == 1)
-		ics = 1;
-	else if (spi_get_chipselect(spi, 0) == 2)
-		ics = 2;
-	else if (spi_get_chipselect(spi, 0) == 3)
-		ics = 3;
-	else {
-		ret = -EINVAL;
-		goto exit;
-	}
-#else
-	if (spi->chip_select == 0)
-		ics = 0;
-	else if (spi->chip_select == 1)
-		ics = 1;
-	else if (spi->chip_select == 2)
-		ics = 2;
-	else if (spi->chip_select == 3)
-		ics = 3;
-	else {
-		ret = -EINVAL;
-		goto exit;
-	}
-#endif
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	if (spi->mode & SPI_CS_HIGH) {
-		if (spi_get_chipselect(spi, 0) == 0)
-			spicfg.scs_polar |= BIT(0);
-		else if (spi_get_chipselect(spi, 0) == 1)
-			spicfg.scs_polar |= BIT(1);
-		else if (spi_get_chipselect(spi, 0) == 2)
-			spicfg.scs_polar |= BIT(2);
-		else if (spi_get_chipselect(spi, 0) == 3)
-			spicfg.scs_polar |= BIT(3);
-		else {
-			ret = -EINVAL;
-			goto exit;
-		}
-	} else {
-		if (spi_get_chipselect(spi, 0) == 0)
-			spicfg.scs_polar |= 0x00;
-		else if (spi_get_chipselect(spi, 0) == 1)
-			spicfg.scs_polar |= 0x00;
-		else if (spi_get_chipselect(spi, 0) == 2)
-			spicfg.scs_polar |= 0x00;
-		else if (spi_get_chipselect(spi, 0) == 3)
-			spicfg.scs_polar |= 0x00;
-		else {
-			ret = -EINVAL;
-			goto exit;
-		}
-	}
-#else
-	if (spi->mode & SPI_CS_HIGH) {
-		if (spi->chip_select == 0)
-			spicfg.scs_polar |= BIT(0);
-		else if (spi->chip_select == 1)
-			spicfg.scs_polar |= BIT(1);
-		else if (spi->chip_select == 2)
-			spicfg.scs_polar |= BIT(2);
-		else if (spi->chip_select == 3)
-			spicfg.scs_polar |= BIT(3);
-		else {
-			ret = -EINVAL;
-			goto exit;
-		}
-	} else {
-		if (spi->chip_select == 0)
-			spicfg.scs_polar |= 0x00;
-		else if (spi->chip_select == 1)
-			spicfg.scs_polar |= 0x00;
-		else if (spi->chip_select == 2)
-			spicfg.scs_polar |= 0x00;
-		else if (spi->chip_select == 3)
-			spicfg.scs_polar |= 0x00;
-		else {
-			ret = -EINVAL;
-			goto exit;
-		}
-	}
-#endif
-
-	if (ch9341spi_init(ch34x_dev, &spicfg) == false) {
-		DEV_ERR(CH34X_USBDEV, "Failed to init SPI interface.");
-		ret = -1;
-	} else {
-		ret = 0;
-		memcpy(&ch34x_dev->spicfg_ch9341, &spicfg,
-		       sizeof(mspi_cfg_ch9341));
-	}
-
-	if (ch9341spi_set_defcs(ch34x_dev, ics) == false) {
-		DEV_ERR(CH34X_USBDEV, "Failed to init SPI CS.");
-		ret = -1;
-		goto exit;
-	} else
-		ret = 0;
-
-exit:
-	mutex_unlock(&ch34x_dev->io_mutex);
-	return ret;
-}
-
-static const u8 msbtable[256] = {
-	0x00, 0x80, 0x40, 0xC0, 0x20, 0xA0, 0x60, 0xE0,
-	0x10, 0x90, 0x50, 0xD0, 0x30, 0xB0, 0x70, 0xF0, // 0XH
-	0x08, 0x88, 0x48, 0xC8, 0x28, 0xA8, 0x68, 0xE8,
-	0x18, 0x98, 0x58, 0xD8, 0x38, 0xB8, 0x78, 0xF8, // 1XH
-	0x04, 0x84, 0x44, 0xC4, 0x24, 0xA4, 0x64, 0xE4,
-	0x14, 0x94, 0x54, 0xD4, 0x34, 0xB4, 0x74, 0xF4, // 2XH
-	0x0C, 0x8C, 0x4C, 0xCC, 0x2C, 0xAC, 0x6C, 0xEC,
-	0x1C, 0x9C, 0x5C, 0xDC, 0x3C, 0xBC, 0x7C, 0xFC, // 3XH
-	0x02, 0x82, 0x42, 0xC2, 0x22, 0xA2, 0x62, 0xE2,
-	0x12, 0x92, 0x52, 0xD2, 0x32, 0xB2, 0x72, 0xF2, // 4XH
-	0x0A, 0x8A, 0x4A, 0xCA, 0x2A, 0xAA, 0x6A, 0xEA,
-	0x1A, 0x9A, 0x5A, 0xDA, 0x3A, 0xBA, 0x7A, 0xFA, // 5XH
-	0x06, 0x86, 0x46, 0xC6, 0x26, 0xA6, 0x66, 0xE6,
-	0x16, 0x96, 0x56, 0xD6, 0x36, 0xB6, 0x76, 0xF6, // 6XH
-	0x0E, 0x8E, 0x4E, 0xCE, 0x2E, 0xAE, 0x6E, 0xEE,
-	0x1E, 0x9E, 0x5E, 0xDE, 0x3E, 0xBE, 0x7E, 0xFE, // 7XH
-	0x01, 0x81, 0x41, 0xC1, 0x21, 0xA1, 0x61, 0xE1,
-	0x11, 0x91, 0x51, 0xD1, 0x31, 0xB1, 0x71, 0xF1, // 8XH
-	0x09, 0x89, 0x49, 0xC9, 0x29, 0xA9, 0x69, 0xE9,
-	0x19, 0x99, 0x59, 0xD9, 0x39, 0xB9, 0x79, 0xF9, // 9XH
-	0x05, 0x85, 0x45, 0xC5, 0x25, 0xA5, 0x65, 0xE5,
-	0x15, 0x95, 0x55, 0xD5, 0x35, 0xB5, 0x75, 0xF5, // AXH
-	0x0D, 0x8D, 0x4D, 0xCD, 0x2D, 0xAD, 0x6D, 0xED,
-	0x1D, 0x9D, 0x5D, 0xDD, 0x3D, 0xBD, 0x7D, 0xFD, // BXH
-	0x03, 0x83, 0x43, 0xC3, 0x23, 0xA3, 0x63, 0xE3,
-	0x13, 0x93, 0x53, 0xD3, 0x33, 0xB3, 0x73, 0xF3, // CXH
-	0x0B, 0x8B, 0x4B, 0xCB, 0x2B, 0xAB, 0x6B, 0xEB,
-	0x1B, 0x9B, 0x5B, 0xDB, 0x3B, 0xBB, 0x7B, 0xFB, // DXH
-	0x07, 0x87, 0x47, 0xC7, 0x27, 0xA7, 0x67, 0xE7,
-	0x17, 0x97, 0x57, 0xD7, 0x37, 0xB7, 0x77, 0xF7, // EXH
-	0x0F, 0x8F, 0x4F, 0xCF, 0x2F, 0xAF, 0x6F, 0xEF,
-	0x1F, 0x9F, 0x5F, 0xDF, 0x3F, 0xBF, 0x7F, 0xFF, // FXH
-};
-
-static int ch9341_spi_native_dma(struct ch34x_device *ch34x_dev,
-				 struct spi_device *spi, bool cs_start,
-				 bool cs_stop, const u8 *tx, u8 *rx,
-				 int len)
-{
-	int bytes_to_copy;
-	int result = 0;
-	bool first_packet = true;
-	int total_len = len;
-	int i;
-	bool lsb = spi->mode & SPI_LSB_FIRST;
-
-	if (!tx) {
-		dev_err(&spi->dev, "No buffer for transfer\n");
-		return -EINVAL;
-	}
-
-	if (!tx && !rx) {
-		dev_err(&spi->dev, "No buffer for transfer\n");
-		return -EINVAL;
-	}
-
-	while (total_len) {
-		bytes_to_copy = min(total_len, CH9341_SPI_MAX_LENGTH);
-
-		/* Fill output buffer with command and output data */
-		ch34x_dev->bulkout_buf[0] = USB20_CMD_SPI_RD_WR;
-		ch34x_dev->bulkout_buf[1] = (u8)~USB20_CMD_SPI_RD_WR;
-		ch34x_dev->bulkout_buf[2] = (u8)bytes_to_copy;
-		ch34x_dev->bulkout_buf[3] = (u8)(bytes_to_copy >> 8) |
-					    BIT(7);
-		if (lsb) {
-			for (i = 0; i < bytes_to_copy; i++)
-				ch34x_dev->bulkout_buf[CH9341_CMD_HEADER +
-						       i] =
-					msbtable[*(tx + i)];
-		} else
-			memcpy(ch34x_dev->bulkout_buf + CH9341_CMD_HEADER,
-			       tx, bytes_to_copy);
-
-		tx += bytes_to_copy;
-
-		if (first_packet) {
-			if (cs_start)
-				ch34x_dev->bulkout_buf[3] |= BIT(6);
-		}
-
-		if (total_len == bytes_to_copy) {
-			if (cs_stop)
-				ch34x_dev->bulkout_buf[3] |= BIT(5);
-		}
-
-		result = ch34x_usb_transfer(
-			ch34x_dev, CH_SPI,
-			bytes_to_copy + CH9341_CMD_HEADER, 0);
-		if (result != (bytes_to_copy + CH9341_CMD_HEADER)) {
-			result = -EIO;
-			goto exit;
-		}
-
-		result = ch34x_usb_transfer(ch34x_dev, CH_SPI, 0,
-					    bytes_to_copy +
-						    CH9341_CMD_HEADER);
-		if ((result != (bytes_to_copy + CH9341_CMD_HEADER)) ||
-		    (ch34x_dev->bulkin_buf[0] != USB20_CMD_SPI_RD_WR)) {
-			result = -EIO;
-			goto exit;
-		}
-
-		/* Fill input data with input buffer */
-		if (lsb) {
-			for (i = 0; i < bytes_to_copy; i++)
-				*(rx + i) = msbtable
-					[ch34x_dev->bulkin_buf
-						 [CH9341_CMD_HEADER + i]];
-		} else
-			memcpy(rx,
-			       ch34x_dev->bulkin_buf + CH9341_CMD_HEADER,
-			       bytes_to_copy);
-		rx += bytes_to_copy;
-		total_len -= bytes_to_copy;
-		first_packet = false;
-		result = 0;
-	}
-exit:
-	return result;
-}
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-static int ch9341_spi_transfer_one_message(struct spi_controller *ctrl,
-					   struct spi_message *msg)
-#else
-static int ch9341_spi_transfer_one_message(struct spi_master *ctrl,
-					   struct spi_message *msg)
-#endif
-{
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	struct ch34x_device *ch34x_dev = ch34x_spi_controller_to_dev(ctrl);
-#else
-	struct ch34x_device *ch34x_dev = ch34x_spi_maser_to_dev(ctrl);
-#endif
-	struct spi_transfer *xfer;
-	struct spi_transfer *first_xfer;
-	int ret = 0;
-
-	mutex_lock(&ch34x_dev->io_mutex);
-
-	first_xfer = list_first_entry(&msg->transfers, struct spi_transfer,
-				      transfer_list);
-	ret = ch9341_spi_transfer_setup(ch34x_dev, first_xfer);
-	if (ret < 0)
-		goto out;
-
-	bool cs_start = true;
-	bool cs_stop = false;
-
-	list_for_each_entry(xfer, &msg->transfers, transfer_list) {
-		if ((xfer->tx_buf == NULL && xfer->rx_buf == NULL) ||
-		    (xfer->len <= 0) ||
-		    (xfer->len > CH34X_SPI_MAX_XFER_SIZE)) {
-			dev_err(&msg->spi->dev,
-				"Illegal transfer, len:%d\n", xfer->len);
-			goto out;
-		}
-
-		reinit_completion(&ctrl->xfer_completion);
-		if (list_is_last(&xfer->transfer_list, &msg->transfers)) {
-			if (xfer->cs_change)
-				cs_stop =
-					false; /* Keep cs active when this xfer ends */
-			else
-				cs_stop =
-					true; /* Deactive cs when this xfer ends */
-		} else {
-			if (xfer->cs_change)
-				cs_stop =
-					true; /* Deactive cs when this xfer ends */
-			else
-				cs_stop =
-					false; /* Keep cs active when this xfer ends */
-		}
-
-		ret = ch9341_spi_native_dma(ch34x_dev, msg->spi, cs_start,
-					    cs_stop, xfer->tx_buf,
-					    xfer->rx_buf, xfer->len);
-		if (ret < 0) {
-			dev_err(&msg->spi->dev,
-				"SPI transfer failed: %d\n", ret);
-			goto out;
-		}
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 5, 0)
-		spi_transfer_delay_exec(xfer);
-#else
-		if (xfer->delay_usecs)
-			udelay(xfer->delay_usecs);
-#endif
-		if (list_is_last(&xfer->transfer_list, &msg->transfers)) {
-		} else {
-			if (xfer->cs_change)
-				cs_start =
-					true; /* Active cs when next xfer starts */
-			else
-				cs_start =
-					false; /* Keep cs when next xfer starts */
-		}
-
-		if (msg->status != -EINPROGRESS)
-			goto out;
-		msg->actual_length += xfer->len;
-	}
-
-out:
-	mutex_unlock(&ch34x_dev->io_mutex);
-
-	if (msg->status == -EINPROGRESS)
-		msg->status = ret;
-
-	spi_finalize_current_message(ctrl);
-
-	return ret;
-}
-
 static void ch34x_spi_unregister(struct ch34x_device *ch34x_dev)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
@@ -2124,16 +1615,9 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 	if (ch34x_dev->chiptype == CHIP_CH341)
 		ch34x_dev->master->num_chipselect =
 			CH341_SPI_MAX_NUM_DEVICES;
-	else if (ch34x_dev->chiptype == CHIP_CH347F ||
-		 ch34x_dev->chiptype == CHIP_CH347T)
-		ch34x_dev->master->num_chipselect =
-			CH347_SPI_MAX_NUM_DEVICES;
-	else if (ch34x_dev->chiptype == CHIP_CH9341C)
-		ch34x_dev->master->num_chipselect =
-			CH9341_SPI_MAX_NUM_DEVICES;
 	else
 		ch34x_dev->master->num_chipselect =
-			CH339_SPI_MAX_NUM_DEVICES;
+			CH347_SPI_MAX_NUM_DEVICES;
 	ch34x_dev->master->mode_bits = SPI_MODE_3 | SPI_LSB_FIRST |
 				       SPI_CS_HIGH;
 
@@ -2157,14 +1641,6 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 12, 0)
 		ch34x_dev->master->max_speed_hz = CH341_SPI_MAX_FREQ;
 		ch34x_dev->master->min_speed_hz = CH341_SPI_MIN_FREQ;
-#endif
-	} else if (ch34x_dev->chiptype == CHIP_CH9341C) {
-		ch34x_dev->master->transfer_one_message =
-			ch9341_spi_transfer_one_message;
-		ch34x_dev->master->setup = ch9341_spi_setup;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 12, 0)
-		ch34x_dev->master->max_speed_hz = CH9341_SPI_MAX_FREQ;
-		ch34x_dev->master->min_speed_hz = CH9341_SPI_MIN_FREQ;
 #endif
 	} else {
 		ch34x_dev->master->transfer_one_message =
@@ -2228,8 +1704,8 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 	 * If the SPI device driver uses interrupt I/O, there are two cases:
 	 * Case 1: Using extended GPIO of chip as the interrupt I/O
 	 *      The gpio_index variable indicates the hardware GPIO pin index of chip
-	 *      (CH347F: 0-7, corresponding to GPIO0~7; CH347T: 0-2, corresponding to GPIO4/6/7;
-	 *       CH9341C: 0/1/2/7/8/9, corresponding to GPIO0/1/2/7/8/9)
+	 *      CH347F indices 0-7 correspond to GPIO0-7.
+	 *      CH347T indices 0-2 correspond to GPIO4, GPIO6 and GPIO7.
 	 * Case 2: Using the SoC's GPIO as the interrupt I/O
 	 *      The gpio_index variable indicates the corresponding GPIO number.
 	 *      Generally, you can view the gpiochip/base+index value in the system's /sys/class/gpio directory

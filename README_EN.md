@@ -6,7 +6,7 @@ The CH347F adds SPI, I²C, and GPIO with interrupts to a Linux host. This module
 
 `usb.c` manages USB transfers and hotplug. The MFD framework creates `ch34x-gpio`, `ch34x-spi`, and `ch34x-i2c` platform devices under the same USB interface. Each platform driver registers its controller and reports readiness to the USB parent through the Linux component framework. On disconnect, the USB parent stops transfers and then removes the child devices.
 
-The protocol code for CH341, CH347T, CH339W, and CH9341C remains in the tree. These chips are unverified with the MFD changes and USB matching is disabled for them. Their pinouts and operating modes remain as historical hardware reference.
+The protocol code for CH341 and CH347T remains in the tree. These chips are unverified with the MFD changes and USB matching is disabled for them. Their pinouts and operating modes remain as historical hardware reference.
 
 ### 1.1 CH347F SPI Interface
 
@@ -36,34 +36,14 @@ The protocol code for CH341, CH347T, CH339W, and CH9341C remains in the tree. Th
 - Transfer Width: 8-bit / 16-bit
 - Chip Select: 2 channels (Active High or Active Low)
 
-### 1.3 CH9341C SPI Interface (Historical Reference)
-
-| **Pin** | **SPI Function** | **Multiplexed GPIO** |
-| :-----: | :--------------: | :------------------: |
-|   24    |       SCS0       |          -           |
-|   17    |       SCS1       |        GPIO4         |
-|   16    |       SCS2       |        GPIO5         |
-|   15    |       SCS3       |        GPIO6         |
-|   25    |       SCK        |          -           |
-|   26    |       MOSI       |          -           |
-|    1    |       MISO       |          -           |
-
-**SPI Features:**
-
-- SPI Modes: 0 / 3
-- Clock Frequency: 750 kHz – 24 MHz
-- Bit Ordering: MSB / LSB first
-- Transfer Width: 8-bit
-- Chip Select: 4 channels (Active High or Active Low)
-
-### 1.4 CH347F I2C Interface
+### 1.3 CH347F I2C Interface
 
 | **Pin** | **I2C Function** | **Multiplexed GPIO** |
 | :-----: | :--------------: | :------------------: |
 |   11    |       SCL        |          -           |
 |   12    |       SDA        |          -           |
 
-### 1.5 CH347T I2C Interface (Historical Reference)
+### 1.4 CH347T I2C Interface (Historical Reference)
 
 | **Pin** | **I2C Function** | **Multiplexed GPIO** |
 | :-----: | :--------------: | :------------------: |
@@ -72,16 +52,7 @@ The protocol code for CH341, CH347T, CH339W, and CH9341C remains in the tree. Th
 
 The CH347F/T hardware supports I²C clocks of 20 kHz, 100 kHz, 400 kHz, 750 kHz, and 1 MHz. The CH347F driver defaults to 100 kHz.
 
-### 1.6 CH9341C I2C Interface (Historical Reference)
-
-| **Pin** | **I2C Function** | **Multiplexed GPIO** |
-| :-----: | :--------------: | :------------------: |
-|   22    |       SCL        |          -           |
-|   23    |       SDA        |          -           |
-
-The CH9341C hardware supports I²C clocks of 20 kHz, 100 kHz, 400 kHz, and 750 kHz.
-
-### 1.7 CH347F GPIO Interface
+### 1.5 CH347F GPIO Interface
 
 | **Pin** | **Multiplexed GPIO** | **GPIO Interrupt**                                           |
 | :-----: | :------------------: | ------------------------------------------------------------ |
@@ -96,7 +67,7 @@ The CH9341C hardware supports I²C clocks of 20 kHz, 100 kHz, 400 kHz, and 750 k
 
 *Hardware supports GPIO0–GPIO7 without pin multiplexing conflicts against SPI/I2C; all GPIOs are exposed by this driver.*
 
-### 1.8 CH347T GPIO Interface (Historical Reference)
+### 1.6 CH347T GPIO Interface (Historical Reference)
 
 | **Pin** | **Multiplexed GPIO** | **GPIO Interrupt** |
 | :-----: | :------------------: | :----------------: |
@@ -105,21 +76,6 @@ The CH9341C hardware supports I²C clocks of 20 kHz, 100 kHz, 400 kHz, and 750 k
 |   13    |        GPIO7         |     Supported      |
 
 *Some CH347T GPIOs share pins with SPI and I²C. The previous driver exposed GPIO4, GPIO6, and GPIO7.*
-
-### 1.9 CH9341C GPIO Interface (Historical Reference)
-
-| **Pin** | **Multiplexed GPIO** | **GPIO Interrupt** |
-| ------- | -------------------- | ------------------ |
-| 21      | GPIO0                | Supported          |
-| 20      | GPIO1                | Supported          |
-| 19      | GPIO2                | Supported          |
-| 18      | GPIO3                | -                  |
-| 17      | GPIO4                | -                  |
-| 16      | GPIO5                | -                  |
-| 15      | GPIO6                | -                  |
-| 13      | GPIO7                | Supported          |
-| 12      | GPIO8                | Supported          |
-| 11      | GPIO9                | Supported          |
 
 ## 2. Driver Build & Operations
 
@@ -296,7 +252,7 @@ If the target driver lacks an `id_table`, add one to the driver:
 
 ```
 static const struct i2c_device_id xxx_i2c_id[] = {
-    { "ch934x", 0 },
+    { "example_chip", 0 },
     { }
 };
 MODULE_DEVICE_TABLE(i2c, xxx_i2c_id);
@@ -450,9 +406,5 @@ These modes describe hardware capabilities. The current driver binds only to the
   - Mode 1: [SPI + I2C + UART * 1] (VCP mode)
   - Mode 2: [SPI + I2C + UART * 1] (HID mode)
   - Mode 3: [JTAG + UART * 1] (VCP mode)
-- **CH339W**: Supports 1 operating mode
-  - Mode 0: [UART + SPI + I2C + JTAG + ...]
-- **CH9341C**: Supports 1 operating mode
-  - Mode 0: [SPI + I2C + PWM + GPIO]
 
 For technical support, contact: **tech@wch.cn**

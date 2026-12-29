@@ -328,215 +328,6 @@ static int ch347gpio_set(struct ch34x_device *ch34x_dev, u8 ienable,
 	return 0;
 }
 
-/* CH9341 related APIs */
-static int ch9341gpio_init(struct ch34x_device *ch34x_dev, u8 *cfg_data,
-			   u8 *status_data)
-{
-	u8 *io = ch34x_dev->bulkout_buf;
-	int i, len, olen;
-	mgpio_cfg_ch9341 gpiocfg;
-	mgpio_cfg_recv_ch9341 cfg_recv;
-	int ret = 0;
-
-	mutex_lock(&ch34x_dev->io_mutex);
-	i = 0;
-	len = sizeof(mgpio_cfg_ch9341);
-	io[i++] = CH9341_CMD_GPIO_FUN_SET;
-	io[i++] = (u8)~CH9341_CMD_GPIO_FUN_SET;
-	io[i++] = len;
-	io[i++] = 0x00;
-	memcpy(&io[i], cfg_data, len);
-	len += CH9341_CMD_HEADER;
-
-	if (ch34x_usb_transfer(ch34x_dev, CH_DEF, len, 0) != len) {
-		ret = -EPROTO;
-		goto exit;
-	}
-
-	olen = CH9341_CMD_HEADER + sizeof(mgpio_cfg_recv_ch9341);
-
-	if (ch34x_usb_transfer(ch34x_dev, CH_DEF, 0, olen) != olen) {
-		ret = -EPROTO;
-		goto exit;
-	}
-
-	memcpy(&gpiocfg, cfg_data, sizeof(mgpio_cfg_ch9341));
-	memcpy(&cfg_recv, ch34x_dev->bulkin_buf + CH9341_CMD_HEADER,
-	       sizeof(mgpio_cfg_recv_ch9341));
-
-	for (i = 0; i < CH9341C_MPHSI_GPIOS; i++) {
-		if ((__le16_to_cpu(gpiocfg.gpio_cfg[i]) & BIT(15)) == 0)
-			continue;
-		if (gpiocfg.gpio_cfg[i] != cfg_recv.gpio_cfg[i]) {
-			ret = -EIO;
-			goto exit;
-		}
-	}
-
-	if (status_data)
-		memcpy(status_data,
-		       ch34x_dev->bulkin_buf + CH9341_CMD_HEADER,
-		       olen - CH9341_CMD_HEADER);
-
-exit:
-	mutex_unlock(&ch34x_dev->io_mutex);
-	return ret;
-}
-
-static int ch9341gpio_control(struct ch34x_device *ch34x_dev, u8 *cfg_data,
-			      u8 *status_data)
-{
-	u8 *io = ch34x_dev->bulkout_buf;
-	int i, len;
-	int ret = 0;
-
-	mutex_lock(&ch34x_dev->io_mutex);
-
-	i = 0;
-	io[i++] = USB20_CMD_GPIO_CMD;
-	io[i++] = (u8)~USB20_CMD_GPIO_CMD;
-	io[i++] = 0x08;
-	io[i++] = 0;
-	memcpy(&io[i], cfg_data, 0x08);
-	len = i + 8;
-
-	if (ch34x_usb_transfer(ch34x_dev, CH_DEF, len, 0) != len) {
-		ret = -EPROTO;
-		goto exit;
-	}
-
-	if (ch34x_usb_transfer(ch34x_dev, CH_DEF, 0, len) != len) {
-		ret = -EPROTO;
-		goto exit;
-	}
-
-	if (status_data)
-		memcpy(status_data,
-		       ch34x_dev->bulkin_buf + CH9341_CMD_HEADER,
-		       len - CH9341_CMD_HEADER);
-
-exit:
-	mutex_unlock(&ch34x_dev->io_mutex);
-	return ret;
-}
-
-static bool ch9341_irq_control(struct ch34x_device *ch34x_dev,
-			       u8 gpioindex, bool enable,
-			       unsigned int type)
-{
-	mgpio_cfg_ch9341 gpiocfg = { 0 };
-	u8 mode, val;
-
-	switch (type) {
-	case IRQ_TYPE_EDGE_FALLING:
-		mode = 0;
-		val = 0x02;
-		break;
-	case IRQ_TYPE_EDGE_RISING:
-		mode = 1;
-		val = 0x01;
-		break;
-	case IRQ_TYPE_LEVEL_HIGH:
-		mode = 3;
-		val = 0x01;
-		break;
-	case IRQ_TYPE_LEVEL_LOW:
-		val = 0x02;
-		mode = 2;
-		break;
-	default:
-		return false;
-	}
-
-	gpiocfg.gpio_cfg[gpioindex] |= BIT(15);
-	gpiocfg.gpio_cfg[gpioindex] |= val << 11;
-	if (enable)
-		gpiocfg.gpio_cfg[gpioindex] |= BIT(6);
-	else
-		gpiocfg.gpio_cfg[gpioindex] &= ~BIT(6);
-	gpiocfg.gpio_cfg[gpioindex] |= mode << 4;
-	gpiocfg.gpio_cfg[gpioindex] |= BIT(3);
-	gpiocfg.gpio_cfg[gpioindex] |= 0x01;
-
-	gpiocfg.gpio_cfg[gpioindex] =
-		__cpu_to_le16(gpiocfg.gpio_cfg[gpioindex]);
-
-	if (ch9341gpio_init(ch34x_dev, (u8 *)&gpiocfg, NULL))
-		return false;
-
-	return true;
-}
-
-static int ch9341gpio_get(struct ch34x_device *ch34x_dev, u16 *idata)
-{
-	int j;
-	u8 cfg_data[8] = { 0 };
-	u8 status_data[8] = { 0 };
-	u16 level;
-
-	if (ch9341gpio_control(ch34x_dev, cfg_data, status_data))
-		return -EPROTO;
-
-	level = status_data[2] | (status_data[3] << 8);
-	*idata = 0;
-	for (j = 0; j < CH9341_GPIO_CNT; j++) {
-		/* Get value bit */
-		if (level & BIT(j))
-			*idata |= BIT(j);
-	}
-	return 0;
-}
-
-static int ch9341gpio_set(struct ch34x_device *ch34x_dev, u8 gpioindex,
-			  int value)
-{
-	u8 cfg_data[CH9341_GPIO_CNT] = { 0 };
-	u16 enable = 0, level = 0;
-
-	enable |= BIT(gpioindex);
-	if (value)
-		level |= BIT(gpioindex);
-
-	cfg_data[0] = enable;
-	cfg_data[1] = enable >> 8;
-
-	cfg_data[2] = level;
-	cfg_data[3] = level >> 8;
-
-	if (ch9341gpio_control(ch34x_dev, cfg_data, NULL))
-		return -EPROTO;
-
-	return 0;
-}
-
-static int ch9341gpio_setdirection(struct ch34x_device *ch34x_dev,
-				   u8 gpioindex, bool input, int value)
-{
-	mgpio_cfg_ch9341 gpiocfg = { 0 };
-
-	gpiocfg.gpio_cfg[gpioindex] |= BIT(15);
-	if (input) {
-		gpiocfg.gpio_cfg[gpioindex] &= ~BIT(13);
-		gpiocfg.gpio_cfg[gpioindex] |= BIT(12);
-	} else {
-		gpiocfg.gpio_cfg[gpioindex] |= BIT(13);
-		if (value)
-			gpiocfg.gpio_cfg[gpioindex] |= BIT(12);
-		else
-			gpiocfg.gpio_cfg[gpioindex] &= ~BIT(12);
-	}
-	gpiocfg.gpio_cfg[gpioindex] |= BIT(3);
-	gpiocfg.gpio_cfg[gpioindex] |= 0x01;
-
-	gpiocfg.gpio_cfg[gpioindex] =
-		__cpu_to_le16(gpiocfg.gpio_cfg[gpioindex]);
-
-	if (ch9341gpio_init(ch34x_dev, (u8 *)&gpiocfg, NULL))
-		return -EPROTO;
-
-	return 0;
-}
-
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
 static int ch34x_mphsi_gpio_get_direction(struct gpio_chip *chip,
 					  unsigned offset)
@@ -581,12 +372,7 @@ static int ch34x_mphsi_gpio_set_direction(struct gpio_chip *chip,
 			idataout = 1 << gpioindex;
 	}
 
-	if (ch34x_dev->chiptype == CHIP_CH9341C)
-		return ch9341gpio_setdirection(ch34x_dev, gpioindex, input,
-					       value);
-	else
-		return ch347gpio_set(ch34x_dev, ienable, idirout,
-				     idataout);
+	return ch347gpio_set(ch34x_dev, ienable, idirout, idataout);
 }
 
 static int ch34x_mphsi_gpio_direction_input(struct gpio_chip *chip,
@@ -608,18 +394,14 @@ static int ch34x_mphsi_gpio_get(struct gpio_chip *chip, unsigned offset)
 	int value;
 	u8 cfg_data[CH347_GPIO_CNT] = { 0 };
 	u8 idir;
-	u16 idata;
+	u8 idata;
 	u8 gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
 	int retval;
 
 	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
 	CHECK_PARAM_RET(offset < ch34x_dev->gpio_num, -EINVAL);
 
-	if (ch34x_dev->chiptype == CHIP_CH9341C)
-		retval = ch9341gpio_get(ch34x_dev, &idata);
-	else
-		retval = ch347gpio_get(ch34x_dev, cfg_data, &idir,
-				       (u8 *)&idata);
+	retval = ch347gpio_get(ch34x_dev, cfg_data, &idir, &idata);
 	if (retval)
 		return retval;
 
@@ -642,7 +424,6 @@ static void ch34x_mphsi_gpio_set(struct gpio_chip *chip, unsigned offset,
 	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 	u8 ienable = 0x00, idirout = 0x00, idataout = 0x00;
 	u8 gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
-	int retval;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
@@ -660,14 +441,10 @@ static void ch34x_mphsi_gpio_set(struct gpio_chip *chip, unsigned offset,
 	if (value)
 		idataout = 1 << gpioindex;
 
-	if (ch34x_dev->chiptype == CHIP_CH9341C)
-		retval = ch9341gpio_set(ch34x_dev, gpioindex, value);
-	else
-		retval = ch347gpio_set(ch34x_dev, ienable, idirout,
-				       idataout);
-
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-	return retval;
+	return ch347gpio_set(ch34x_dev, ienable, idirout, idataout);
+#else
+	ch347gpio_set(ch34x_dev, ienable, idirout, idataout);
 #endif
 }
 
@@ -697,14 +474,8 @@ static void irq_set_work(struct work_struct *work)
 	int irq = ch34x_dev->irq_index;
 	int gpioindex = ch34x_dev->gpio_pins[irq]->gpioindex;
 
-	if (ch34x_dev->chiptype == CHIP_CH9341C)
-		ch9341_irq_control(ch34x_dev, gpioindex,
-				   ch34x_dev->irq_enabled[irq],
-				   ch34x_dev->irq_types[irq]);
-	else
-		ch347_irq_control(ch34x_dev, gpioindex,
-				  ch34x_dev->irq_enabled[irq],
-				  ch34x_dev->irq_types[irq]);
+	ch347_irq_control(ch34x_dev, gpioindex, ch34x_dev->irq_enabled[irq],
+			  ch34x_dev->irq_types[irq]);
 }
 
 #ifdef SYSFS_GPIO

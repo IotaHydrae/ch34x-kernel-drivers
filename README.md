@@ -6,7 +6,7 @@
 
 `usb.c` 管理 USB 传输和拔插。MFD 框架为同一个 USB 接口创建 `ch34x-gpio`、`ch34x-spi` 和 `ch34x-i2c` 三个 platform 子设备。各 platform 驱动注册自己的控制器，并通过 component 框架通知 USB 父驱动就绪。拔出时，USB 父驱动先停止传输，再移除子设备。
 
-CH341、CH347T、CH339W、CH9341C 的协议代码仍保留，本次 MFD 重构未验证这些型号，USB 匹配已关闭。下文涉及其他型号的引脚和工作模式仅作历史硬件参考。
+CH341 和 CH347T 的协议代码仍保留，本次 MFD 重构未验证这些型号，USB 匹配已关闭。下文涉及其他型号的引脚和工作模式仅作历史硬件参考。
 
 ## 1.1 CH347F SPI接口
 
@@ -37,35 +37,14 @@ SPI接口特性：
 - 2路片选
 - 片选高/低有效
 
-## 1.3 CH9341C SPI接口（历史参考）
-
-| PIN脚 | SPI功能脚 | GPIO复用脚 |
-| :---: | :-------: | :--------: |
-|  24   |   SCS0    |     -      |
-|  17   |   SCS1    |   GPIO4    |
-|  16   |   SCS2    |   GPIO5    |
-|  15   |   SCS3    |   GPIO6    |
-|  25   |    SCK    |     -      |
-|  26   |   MOSI    |     -      |
-|   1   |   MISO    |     -      |
-
-SPI接口特性：
-
-- SPI模式0/3
-- SPI时钟频率24MHz~750KHz
-- MSB/LSB传输
-- 8位传输
-- 4路片选
-- 片选高/低有效
-
-## 1.4 CH347F I2C接口
+## 1.3 CH347F I2C接口
 
 | PIN脚 | I2C功能脚 | GPIO复用脚 |
 | :---: | :-------: | :--------: |
 |  11   |    SCL    |     -      |
 |  12   |    SDA    |     -      |
 
-## 1.5 CH347T I2C接口（历史参考）
+## 1.4 CH347T I2C接口（历史参考）
 
 | PIN脚 | I2C功能脚 | GPIO复用脚 |
 | :---: | :-------: | :--------: |
@@ -74,16 +53,7 @@ SPI接口特性：
 
 CH347F/T 的硬件支持 20 kHz、100 kHz、400 kHz、750 kHz 和 1 MHz 等 I²C 时钟。CH347F 驱动默认使用 100 kHz。
 
-## 1.6 CH9341C I2C接口（历史参考）
-
-| PIN脚 | I2C功能脚 | GPIO复用脚 |
-| :---: | :-------: | :--------: |
-|  22   |    SCL    |     -      |
-|  23   |    SDA    |     -      |
-
-CH9341C 的硬件支持 20 kHz、100 kHz、400 kHz 和 750 kHz 的 I²C 时钟。
-
-## 1.7 CH347F GPIO接口
+## 1.5 CH347F GPIO接口
 
 | PIN脚 | GPIO复用脚 | GPIO中断                                     |
 | :---: | :--------: | -------------------------------------------- |
@@ -98,7 +68,7 @@ CH9341C 的硬件支持 20 kHz、100 kHz、400 kHz 和 750 kHz 的 I²C 时钟�
 
 CH347F的硬件接口支持GPIO0~GPIO7，引脚未与SPI和I2C复用，此驱动开放支持了所有GPIO。
 
-## 1.8 CH347T GPIO接口（历史参考）
+## 1.6 CH347T GPIO接口（历史参考）
 
 | PIN脚 | GPIO复用脚 | GPIO中断 |
 | :---: | :--------: | -------- |
@@ -107,21 +77,6 @@ CH347F的硬件接口支持GPIO0~GPIO7，引脚未与SPI和I2C复用，此驱动
 |  13   |   gpio7    | 支持     |
 
 CH347T 的部分 GPIO 与 SPI 和 I²C 复用。旧版驱动提供 GPIO4、GPIO6 和 GPIO7。
-
-## 1.9 CH9341C GPIO接口（历史参考）
-
-| PIN脚 | GPIO复用脚 | GPIO中断 |
-| :---: | :--------: | -------- |
-|  21   |   GPIO0    | 支持     |
-|  20   |   GPIO1    | 支持     |
-|  19   |   GPIO2    | 支持     |
-|  18   |   GPIO3    |          |
-|  17   |   GPIO4    |          |
-|  16   |   GPIO5    |          |
-|  15   |   GPIO6    |          |
-|  13   |   GPIO7    | 支持     |
-|  12   |   GPIO8    | 支持     |
-|  11   |   GPIO9    | 支持     |
 
 # 2 驱动操作说明
 
@@ -306,7 +261,7 @@ static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 
 ```c
 static const struct i2c_device_id xxx_i2c_id[] = {
-	{ "ch934x", 0 },
+	{ "example_chip", 0 },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, xxx_i2c_id);
@@ -507,13 +462,5 @@ MODULE_LICENSE("GPL");
 - 模式1: [SPI + I2C + 串口* 1]  VCP 驱动模式
 - 模式2: [SPI + I2C + 串口* 1] HID 驱动模式
 - 模式3: [JTAG + 串口* 1]  VCP 驱动模式
-
-**CH339W支持1种工作模式**
-
-- 模式0: [串口 + SPI + I2C + JTAG + ...]	
-
-**CH9341C支持1种工作模式**
-
-- 模式0: [SPI + I2C + PWM + GPIO]	
 
 有技术问题，可以发邮件至技术邮箱: tech@wch.cn

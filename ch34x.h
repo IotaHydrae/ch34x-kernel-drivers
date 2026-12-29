@@ -133,24 +133,6 @@
 
 #define USB20_CMD_GPIO_CMD 0xCC
 
-#define CH339_CS_NUM 1
-#define CH339W_MPHSI_GPIOS 3
-#define CH339_SPI_MAX_NUM_DEVICES 1
-
-#define CH9341C_MPHSI_GPIOS 10
-#define CH9341_SPI_MAX_LENGTH 0x1000
-#define CH9341C_MAX_GPIOS 6
-
-#define CH9341_CS_NUM 4
-#define CH9341_SPI_MAX_NUM_DEVICES 4
-#define CH9341_SPI_MIN_FREQ 750e3
-#define CH9341_SPI_MAX_FREQ 24e6
-
-#define CH9341_USB_MAX_BULK_SIZE 64
-#define CH9341_USB_MAX_INTR_SIZE 12
-
-#define CH9341_CMD_HEADER 4
-
 #define I2C_SPEED_20K 0
 #define I2C_SPEED_50K 4
 #define I2C_SPEED_100K 1
@@ -160,27 +142,11 @@
 #define I2C_SPEED_1M 6
 #define I2C_SPEED_2M 7
 
-#define CH9341_CMD_GPIO_FUN_SET 0xCE
-#define CH9341_GPIO_CNT 10
-
-#define CH9341_CMD_I2C_INIT 0xDB
-#define CH9341_CMD_I2C_STREAM 0xD9
-
-#define CH9341_I2C_MAX_LENGTH 0x0400
-
-#define CH9341_CMD_I2C_NEW_STM_US 0x01
-#define CH9341_CMD_I2C_NEW_STM_MS 0x02
-#define CH9341_CMD_I2C_NEW_STM_START 0x03
-#define CH9341_CMD_I2C_NEW_STM_STOP 0x04
-#define CH9341_CMD_I2C_NEW_STM_OUT 0x05
-#define CH9341_CMD_I2C_NEW_STM_IN_NACK 0x06
-#define CH9341_CMD_I2C_NEW_STM_IN_ACK 0x07
-#define CH9341_CMD_I2C_NEW_STM_ADDR 0x08
-
 #define DEFAULT_TIMEOUT 1000
 #define CH34X_NW 4
 
 #define MAXCH 3
+#define CH_ALL 0
 
 #ifndef USB_DEVICE_INTERFACE_NUMBER
 #define USB_DEVICE_INTERFACE_NUMBER(vend, prod, num)   \
@@ -190,19 +156,10 @@
 	.bInterfaceNumber = (num)
 #endif
 
-enum _CHANNEL_TYPE {
-	CH_ALL = 0,
-	CH_SPI = 0,
-	CH_I2C = 1,
-	CH_DEF = 2,
-};
-
 typedef enum _CHIP_TYPE {
 	CHIP_CH341 = 0,
 	CHIP_CH347F = 1,
 	CHIP_CH347T = 2,
-	CHIP_CH339W = 3,
-	CHIP_CH9341C,
 } CHIP_TYPE;
 
 struct ch34x_pin_config {
@@ -269,30 +226,6 @@ typedef struct _stream_usbcfg {
 	u8 reserved[4]; /* reserved */
 } stream_hw_cfgs, *pstream_hw_cfgs;
 
-typedef struct {
-	uint8_t mode; /* SPI interface operating mode setting */
-	uint8_t fre_div; /* SPI interface master mode clock divider setting */
-	uint8_t fill_data; /* SPI master default transmit bytes */
-	uint8_t control; /* Other SPI interface configuration byte */
-	uint8_t scs_polar; /* SPI interface chip select pin polarity control */
-	uint16_t data_delay; /* SPI communication delay between each two bytes, unit: mircosecond */
-	uint16_t cs_data_delay; /* SPI communication delay between chip select activate with data start, unit: mircosecond */
-	uint16_t data_cs_delay; /* SPI communication delay between data transmit over with chip select deactivate, unit: mircosecond */
-	uint8_t timeout; /* SPI interface slave mode receive timeout setting, unit: 100uS */
-	uint8_t reserved[4]; /* Bytes reserved */
-} mspi_cfg_ch9341;
-
-typedef struct {
-	uint16_t gpio_cfg[10]; /* GPIO function configuration */
-	uint16_t reserved[6]; /* Bytes reserved */
-	uint8_t filter; /* GPIO delay filter time, in us. This setting applies to all input GPIOs simultaneously. */
-	uint8_t reserved2[3]; /* Bytes reserved */
-} mgpio_cfg_ch9341;
-
-typedef struct __attribute__((packed)) {
-	uint16_t gpio_cfg[10]; /* GPIO pin function configuration */
-} mgpio_cfg_recv_ch9341;
-
 #pragma pack()
 
 struct ch34x_wb {
@@ -358,8 +291,6 @@ struct ch34x_device {
 	u16 firmver;
 	stream_hw_cfgs hwcfg;
 	mspi_cfgs spicfg;
-
-	mspi_cfg_ch9341 spicfg_ch9341;
 
 	struct gpio_chip gpio;
 	u8 gpio_num;

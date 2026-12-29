@@ -1,5 +1,5 @@
 /*
- * USB to SPI/I2C/GPIO controller driver for USB converter chip CH347/CH341/CH339/CH9341, etc.
+ * USB to SPI/I2C/GPIO controller driver for CH34X USB converters.
  *
  * Copyright (C) 2026 Nanjing Qinheng Microelectronics Co., Ltd.
  * Web: http://wch.cn
@@ -21,7 +21,6 @@
  * V1.5 - enable I2C function for CH347F automatically
  *      - fix ch34x_i2c_check_dev function of CH341
  * V1.6 - add support for kernel version beyond 6.8.x
- * V1.7 - add support for CH9341
  */
 
 #include <linux/component.h>
@@ -54,25 +53,6 @@ static const struct ch34x_pin_config ch347f_board_config[CH347F_MPHSI_GPIOS] = {
 	{ 26, NULL, 7, GPIO_MODE_OUT, true },
 };
 
-static const struct ch34x_pin_config ch9341c_board_config[CH9341C_MPHSI_GPIOS] = {
-	{ 17, NULL, 0, GPIO_MODE_IN, true },
-	{ 18, NULL, 1, GPIO_MODE_IN, true },
-	{ 10, NULL, 2, GPIO_MODE_IN, true },
-	{ 9, NULL, 3, GPIO_MODE_IN, false },
-	{ 23, NULL, 4, GPIO_MODE_IN, false },
-	{ 24, NULL, 5, GPIO_MODE_IN, false },
-	{ 25, NULL, 6, GPIO_MODE_IN, false },
-	{ 26, NULL, 7, GPIO_MODE_IN, true },
-	{ 26, NULL, 8, GPIO_MODE_IN, true },
-	{ 26, NULL, 9, GPIO_MODE_IN, true },
-};
-
-static const struct ch34x_pin_config ch339w_board_config[CH339W_MPHSI_GPIOS] = {
-	{ 59, NULL, 1, GPIO_MODE_OUT, false },
-	{ 37, NULL, 2, GPIO_MODE_OUT, false },
-	{ 36, NULL, 3, GPIO_MODE_OUT, false },
-};
-
 static void ch34x_init_pins(struct ch34x_device *ch34x_dev)
 {
 	const struct ch34x_pin_config *pins;
@@ -96,17 +76,6 @@ static void ch34x_init_pins(struct ch34x_device *ch34x_dev)
 		ch34x_dev->gpio_num = ARRAY_SIZE(ch347t_board_config);
 		ch34x_dev->slave_num = CH347_CS_NUM;
 		has_irqs = ch34x_dev->firmver >= 0x0341;
-		break;
-	case CHIP_CH339W:
-		pins = ch339w_board_config;
-		ch34x_dev->gpio_num = ARRAY_SIZE(ch339w_board_config);
-		ch34x_dev->slave_num = CH339_CS_NUM;
-		break;
-	case CHIP_CH9341C:
-		pins = ch9341c_board_config;
-		ch34x_dev->gpio_num = ARRAY_SIZE(ch9341c_board_config);
-		ch34x_dev->slave_num = CH9341_CS_NUM;
-		has_irqs = true;
 		break;
 	default:
 		return;
@@ -270,10 +239,6 @@ retry:
 		if (ch34x_dev->bulkout_buf[0] == CH341_CMD_I2C_STREAM &&
 		    ch34x_dev->bulkout_buf[1] == CH341_CMD_I2C_STM_STA)
 			i2cmode = true;
-		if (ch34x_dev->bulkout_buf[0] == CH9341_CMD_I2C_STREAM &&
-		    ch34x_dev->bulkout_buf[1] ==
-			    (u8)~CH9341_CMD_I2C_STREAM)
-			i2cmode = true;
 	}
 
 	if (in_len == 0) {
@@ -303,9 +268,6 @@ retry:
 
 		if (i2cmode && actual == 1 &&
 		    ch34x_dev->bulkin_buf[0] == 0x00)
-			break;
-		if (i2cmode && actual == 5 &&
-		    ch34x_dev->bulkin_buf[0] == CH9341_CMD_I2C_STREAM)
 			break;
 	}
 
@@ -419,7 +381,7 @@ static void ch34x_usb_complete_intr_urb(struct urb *urb)
 	unsigned long flags;
 	u8 gpioindex;
 	bool triggered;
-	int i, j;
+	int i;
 	u16 io_status;
 	int gpiocount;
 
@@ -433,8 +395,6 @@ static void ch34x_usb_complete_intr_urb(struct urb *urb)
 			gpiocount = CH347F_MPHSI_GPIOS;
 		else if (ch34x_dev->chiptype == CHIP_CH347T)
 			gpiocount = CH347T_MPHSI_GPIOS;
-		else if (ch34x_dev->chiptype == CHIP_CH9341C)
-			gpiocount = CH9341C_MPHSI_GPIOS;
 		else
 			gpiocount = 0;
 
@@ -456,35 +416,6 @@ static void ch34x_usb_complete_intr_urb(struct urb *urb)
 				if (ch34x_dev->irq_enabled[i] && triggered)
 					ch34x_irq_check(ch34x_dev, i);
 			}
-		} else if (ch34x_dev->chiptype == CHIP_CH9341C) {
-			for (j = 0; j + CH9341_USB_MAX_INTR_SIZE <= urb->actual_length;
-			     j += CH9341_USB_MAX_INTR_SIZE) {
-				if (ch34x_dev->intrin_buf[j] != 0xCC ||
-				    ch34x_dev->intrin_buf[j + 1] != 0x33)
-					goto exit;
-				u16 trigger_status =
-					ch34x_dev->intrin_buf
-						[j + CH9341_CMD_HEADER + 2] |
-					(ch34x_dev->intrin_buf
-						 [j + CH9341_CMD_HEADER +
-						  +3]
-					 << 8);
-				for (i = 0; i < gpiocount; i++) {
-					gpioindex = ch34x_dev->gpio_pins[i]
-							    ->gpioindex;
-					triggered = trigger_status &
-						    BIT(i);
-					DEV_DBG(CH34X_USBDEV,
-						"GPIO status: irq_enable[%d]=%d gpioindex=%d triggered=%d",
-						i,
-						ch34x_dev->irq_enabled[i],
-						gpioindex, triggered);
-					if (ch34x_dev->irq_enabled[i] &&
-					    triggered)
-						ch34x_irq_check(ch34x_dev,
-								i);
-				}
-			}
 		} else if (urb->actual_length >= 3) {
 			io_status = (ch34x_dev->intrin_buf[1] & 0x0F)
 					    << 8 |
@@ -495,7 +426,6 @@ static void ch34x_usb_complete_intr_urb(struct urb *urb)
 		}
 	}
 
-exit:
 	if (urb->status == -ENOENT || urb->status == -ECONNRESET ||
 	    urb->status == -ESHUTDOWN)
 		return;
@@ -773,12 +703,6 @@ static int ch34x_usb_probe(struct usb_interface *intf,
 	} else if (id->idProduct == 0x55db) {
 		ch34x_dev->chiptype = CHIP_CH347T;
 		length = CH347_USB_MAX_INTR_SIZE;
-	} else if (id->idProduct == 0x55e7) {
-		ch34x_dev->chiptype = CHIP_CH339W;
-		length = CH347_USB_MAX_INTR_SIZE;
-	} else if (id->idProduct == 0x55ee) {
-		ch34x_dev->chiptype = CHIP_CH9341C;
-		length = CH9341_USB_MAX_INTR_SIZE;
 	} else {
 		ret = -ENODEV;
 		goto error;

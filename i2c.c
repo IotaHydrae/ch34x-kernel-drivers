@@ -315,185 +315,6 @@ error:
 	return retval;
 }
 
-static int ch9341_i2c_stream(struct ch34x_device *ch34x_dev, u32 txlen,
-			     void *txbuf, u32 rxlen, void *rxbuf)
-{
-	int i;
-	int retval = 0;
-	int ackbits = 0;
-	int t_ackbits;
-	u8 *io = ch34x_dev->bulkout_buf;
-
-	u32 windex = 0, rindex = 0;
-	u32 wlen_single = 0, rlen_single = 0;
-	bool tstart, tstop;
-	u32 ilen, olen, tlen;
-	bool lastwrite = false, lastread = false;
-	bool firstwrite = true, firstread = false;
-
-	if (txlen && rxlen) {
-		firstread = true;
-	}
-
-retry:
-	if ((windex + CH9341_I2C_MAX_LENGTH) >= txlen) {
-		wlen_single = txlen - windex;
-		lastwrite = true;
-	} else
-		wlen_single = CH9341_I2C_MAX_LENGTH;
-
-	if (lastwrite) {
-		if ((rindex + CH9341_I2C_MAX_LENGTH) >= rxlen) {
-			rlen_single = rxlen - rindex;
-			lastread = true;
-		} else
-			rlen_single = CH9341_I2C_MAX_LENGTH;
-	} else
-		rlen_single = 0;
-
-	if (firstwrite) {
-		tstart = true;
-		firstwrite = false;
-	} else
-		tstart = false;
-
-	if (rxlen == 0) {
-		if (lastwrite)
-			tstop = true;
-		else
-			tstop = false;
-	} else {
-		if (lastread) {
-			tstop = true;
-		} else
-			tstop = false;
-	}
-
-	i = 0;
-	ackbits = 0;
-	io[i++] = CH9341_CMD_I2C_STREAM;
-	io[i++] = (u8)~CH9341_CMD_I2C_STREAM;
-	io[i++] = 0x00;
-	io[i++] = 0x00;
-
-	if (tstart) {
-		io[i++] = 0x00;
-		io[i++] = CH9341_CMD_I2C_NEW_STM_START << 3;
-	}
-
-	if (wlen_single) {
-		if (tstart) {
-			io[i++] = 0x00;
-			io[i++] = (u8)((CH9341_CMD_I2C_NEW_STM_ADDR << 3) |
-				       0x00);
-			io[i++] = *(u8 *)txbuf;
-			tlen = wlen_single - 1;
-			io[i++] = (u8)tlen;
-			io[i++] = (u8)((CH9341_CMD_I2C_NEW_STM_OUT << 3) |
-				       (tlen >> 8));
-			memcpy(io + i, txbuf + 1, tlen);
-			i += tlen;
-			ackbits += wlen_single;
-
-		} else {
-			tlen = wlen_single;
-			io[i++] = (u8)tlen;
-			io[i++] = (u8)((CH9341_CMD_I2C_NEW_STM_OUT << 3) |
-				       (tlen >> 8));
-			memcpy(io + i, txbuf + windex, tlen);
-			i += tlen;
-			ackbits += wlen_single;
-		}
-	}
-
-	if (rlen_single) {
-		if (firstread) {
-			firstread = false;
-			io[i++] = 0x00;
-			io[i++] = CH9341_CMD_I2C_NEW_STM_START
-				  << 3;
-			io[i++] = 0x00;
-			io[i++] = (u8)((CH9341_CMD_I2C_NEW_STM_ADDR << 3) |
-				       0x00);
-			io[i++] = *(u8 *)txbuf | 0x01;
-			ackbits += 1;
-		}
-
-		io[i++] = (u8)rlen_single;
-		if (tstop) {
-			io[i++] = (u8)((CH9341_CMD_I2C_NEW_STM_IN_NACK
-					<< 3) |
-				       (rlen_single >> 8));
-		} else
-			io[i++] =
-				(u8)((CH9341_CMD_I2C_NEW_STM_IN_ACK << 3) |
-				     (rlen_single >> 8));
-	}
-
-	if (tstop) {
-		io[i++] = 0x00;
-		io[i++] = CH9341_CMD_I2C_NEW_STM_STOP << 3;
-	}
-
-	ilen = i;
-
-	io[2] = (u8)(ilen - 4);
-	io[3] = (u8)((ilen - 4) >> 8);
-
-	if (rlen_single) {
-		olen = rlen_single + CH9341_CMD_HEADER + 2;
-		retval = ch34x_usb_transfer(ch34x_dev, CH_I2C, ilen, olen);
-		if (retval != olen) {
-			retval = -EPROTO;
-			goto exit;
-		}
-
-		t_ackbits = ch34x_dev->bulkin_buf[CH9341_CMD_HEADER] |
-			    (ch34x_dev->bulkin_buf[CH9341_CMD_HEADER + 1]
-			     << 8);
-		if (t_ackbits != ackbits) {
-			retval = -EPROTO;
-			goto exit;
-		}
-
-		olen -= CH9341_CMD_HEADER + 2;
-		memcpy(rxbuf + rindex,
-		       ch34x_dev->bulkin_buf + CH9341_CMD_HEADER + 2,
-		       olen);
-
-		windex += wlen_single;
-		rindex += rlen_single;
-		if (windex >= txlen && rindex >= rxlen) {
-			goto exit;
-		} else {
-			goto retry;
-		}
-	} else {
-		olen = CH9341_CMD_HEADER + 2;
-		retval = ch34x_usb_transfer(ch34x_dev, CH_I2C, ilen, olen);
-		if (retval != olen) {
-			retval = -EPROTO;
-			goto exit;
-		}
-
-		t_ackbits = ch34x_dev->bulkin_buf[CH9341_CMD_HEADER] |
-			    (ch34x_dev->bulkin_buf[CH9341_CMD_HEADER + 1]
-			     << 8);
-		if (t_ackbits != ackbits) {
-			retval = -EPROTO;
-			goto exit;
-		}
-		windex += wlen_single;
-		if (windex >= txlen && rindex >= rxlen) {
-			goto exit;
-		} else {
-			goto retry;
-		}
-	}
-exit:
-	return retval;
-}
-
 static int ch34x_i2c_xfer(struct i2c_adapter *adapter,
 			  struct i2c_msg *msgs, int num)
 {
@@ -528,11 +349,6 @@ static int ch34x_i2c_xfer(struct i2c_adapter *adapter,
 							  txbuf,
 							  msgs[0].len,
 							  msgs[0].buf);
-			else if (ch34x_dev->chiptype == CHIP_CH9341C)
-				retval = ch9341_i2c_stream(ch34x_dev, 0x01,
-							   txbuf,
-							   msgs[0].len,
-							   msgs[0].buf);
 			else
 				retval = ch347_i2c_stream(ch34x_dev, 0x01,
 							  txbuf,
@@ -547,10 +363,6 @@ static int ch34x_i2c_xfer(struct i2c_adapter *adapter,
 				retval = ch341_i2c_stream(ch34x_dev,
 							  msgs[0].len + 1,
 							  txbuf, 0, NULL);
-			else if (ch34x_dev->chiptype == CHIP_CH9341C)
-				retval = ch9341_i2c_stream(ch34x_dev,
-							   msgs[0].len + 1,
-							   txbuf, 0, NULL);
 			else
 				retval = ch347_i2c_stream(ch34x_dev,
 							  msgs[0].len + 1,
@@ -571,10 +383,6 @@ static int ch34x_i2c_xfer(struct i2c_adapter *adapter,
 			memcpy(&txbuf[1], msgs[0].buf, msgs[0].len);
 			if (ch34x_dev->chiptype == CHIP_CH341)
 				retval = ch341_i2c_stream(
-					ch34x_dev, msgs[0].len + 1, txbuf,
-					msgs[1].len, msgs[1].buf);
-			else if (ch34x_dev->chiptype == CHIP_CH9341C)
-				retval = ch9341_i2c_stream(
 					ch34x_dev, msgs[0].len + 1, txbuf,
 					msgs[1].len, msgs[1].buf);
 			else
@@ -613,77 +421,20 @@ static const struct i2c_algorithm ch34x_i2c_algorithm = {
 static int ch34x_mphsi_i2c_init(struct ch34x_device *ch34x_dev, u8 speed)
 {
 	int retval;
-	u32 i2c_clock;
-	int i = 0;
 
-	if ((ch34x_dev->chiptype == CHIP_CH347T &&
-	     ch34x_dev->firmver < 0x0341) ||
-	    ch34x_dev->chiptype == CHIP_CH341 ||
-	    ch34x_dev->chiptype == CHIP_CH9341C) {
-		if (speed > 3)
-			return -EINVAL;
-	}
-
-	switch (speed) {
-	case I2C_SPEED_20K:
-		i2c_clock = 20 * 1000;
-		break;
-	case I2C_SPEED_50K:
-		i2c_clock = 50 * 1000;
-		break;
-	case I2C_SPEED_100K:
-		i2c_clock = 100 * 1000;
-		break;
-	case I2C_SPEED_200K:
-		i2c_clock = 200 * 1000;
-		break;
-	case I2C_SPEED_400K:
-		i2c_clock = 400 * 1000;
-		break;
-	case I2C_SPEED_750K:
-		i2c_clock = 750 * 1000;
-		break;
-	case I2C_SPEED_1M:
-		i2c_clock = 1000 * 1000;
-		break;
-	}
+	if ((ch34x_dev->chiptype == CHIP_CH341 ||
+	     (ch34x_dev->chiptype == CHIP_CH347T &&
+	      ch34x_dev->firmver < 0x0341)) && speed > 3)
+		return -EINVAL;
 
 	mutex_lock(&ch34x_dev->io_mutex);
-
-	if (ch34x_dev->chiptype == CHIP_CH9341C) {
-		ch34x_dev->bulkout_buf[i++] = CH9341_CMD_I2C_INIT;
-		ch34x_dev->bulkout_buf[i++] = (u8)~CH9341_CMD_I2C_INIT;
-		ch34x_dev->bulkout_buf[i++] = 10;
-		ch34x_dev->bulkout_buf[i++] = 0;
-		ch34x_dev->bulkout_buf[i++] = 0;
-		ch34x_dev->bulkout_buf[i++] = i2c_clock;
-		ch34x_dev->bulkout_buf[i++] = i2c_clock >> 8;
-		ch34x_dev->bulkout_buf[i++] = i2c_clock >> 16;
-		ch34x_dev->bulkout_buf[i++] = i2c_clock >> 24;
-		ch34x_dev->bulkout_buf[i++] = BIT(5);
-		i += 4;
-		retval = ch34x_usb_transfer(ch34x_dev, CH_I2C, i, 5);
-		if (retval != 5)
-			retval = -EPROTO;
-		else if (ch34x_dev->bulkin_buf[0] == CH9341_CMD_I2C_INIT &&
-			 ch34x_dev->bulkin_buf[4] == 0x00)
-			retval = 0;
-		else
-			retval = -EIO;
-	} else {
-		/* Set ch34x I2C speed */
-		ch34x_dev->bulkout_buf[0] = CH341_CMD_I2C_STREAM;
-		ch34x_dev->bulkout_buf[1] = CH341_CMD_I2C_STM_SET | speed;
-		ch34x_dev->bulkout_buf[2] = CH341_CMD_I2C_STM_END;
-		retval = ch34x_usb_transfer(ch34x_dev, CH_ALL, 3, 0);
-		if (retval < 0)
-			retval = -EIO;
-		else
-			retval = 0;
-	}
-
+	ch34x_dev->bulkout_buf[0] = CH341_CMD_I2C_STREAM;
+	ch34x_dev->bulkout_buf[1] = CH341_CMD_I2C_STM_SET | speed;
+	ch34x_dev->bulkout_buf[2] = CH341_CMD_I2C_STM_END;
+	retval = ch34x_usb_transfer(ch34x_dev, CH_ALL, 3, 0);
 	mutex_unlock(&ch34x_dev->io_mutex);
-	return retval;
+
+	return retval < 0 ? -EIO : 0;
 }
 
 static int ch34x_mphsi_i2c_setstretch(struct ch34x_device *ch34x_dev,
@@ -790,8 +541,8 @@ static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 	 * If the I2C device driver uses interrupt I/O, there are two cases:
 	 * Case 1: Using extended GPIO of chip as the interrupt I/O
 	 *      The gpio_index variable indicates the hardware GPIO pin index of chip
-	 *      (CH347F: 0-7, corresponding to GPIO0~7; CH347T: 0-2, corresponding to GPIO4/6/7;
-	 *       CH9341C: 0/1/2/7/8/9, corresponding to GPIO0/1/2/7/8/9)
+	 *      (CH347F: 0-7, corresponding to GPIO0-7;
+	 *       CH347T: 0-2, corresponding to GPIO4/6/7)
 	 * Case 2: Using the SoC's GPIO as the interrupt I/O
 	 *      The gpio_index variable indicates the corresponding GPIO number.
 	 *      Generally, you can view the gpiochip/base+index value in the system's /sys/class/gpio directory
