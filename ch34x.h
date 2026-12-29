@@ -1,5 +1,5 @@
-#ifndef _CH34X_MPHSI_H
-#define _CH34X_MPHSI_H
+#ifndef _CH34X_H
+#define _CH34X_H
 
 #define DEBUG
 #define VERBOSE_DEBUG
@@ -17,8 +17,6 @@
 #include <linux/spi/spi.h>
 #include <linux/irq.h>
 #include <linux/platform_device.h>
-#include <linux/idr.h>
-#include <linux/usb.h>
 #include <linux/i2c.h>
 #include <linux/gpio.h>
 #include <linux/list.h>
@@ -39,10 +37,12 @@
 	dev_info(d, "%s: " f "\n", __FUNCTION__, ##__VA_ARGS__)
 
 #define DRIVER_AUTHOR "WCH"
-#define DRIVER_ALIAS "SPI/I2C/GPIO: CH347/CH341/CH339/CH9341"
-#define DRIVER_DESC \
-	"USB to SPI/I2C/GPIO controller driver for CH347/CH341/CH339/CH9341, etc."
+#define DRIVER_DESC "CH347F USB to SPI/I2C/GPIO MFD driver"
 #define VERSION_DESC "V1.7 On 2026.09"
+
+#define CH34X_GPIO_CELL "ch34x-gpio"
+#define CH34X_SPI_CELL "ch34x-spi"
+#define CH34X_I2C_CELL "ch34x-i2c"
 
 /* Check for condition and return with or without err code if it fails */
 #define CHECK_PARAM_RET(cond, err) \
@@ -54,8 +54,6 @@
 
 #define MAX_BUFFER_LENGTH (64 * 1024)
 
-#define CH34X_SPI_MAX_NUM_DEVICES 8
-#define CH34X_I2C_MAX_NUM_DEVICES 16
 #define CH34X_MAX_GPIOS 64
 #define CH34X_SPI_MAX_XFER_SIZE (64 * 1024 - 16 * USB20_CMD_HEADER)
 
@@ -211,11 +209,6 @@ typedef enum _CHIP_TYPE {
 	CHIP_CH9341C,
 } CHIP_TYPE;
 
-struct ch341_pin_config {
-	u8 pin; /* pin number of CH341 */
-	char *name; /* pin name */
-};
-
 struct ch34x_pin_config {
 	u8 pin; /* pin number of CH347 */
 	char *name; /* pin name */
@@ -318,7 +311,6 @@ struct ch34x_wb {
 /* Device specific structure */
 struct ch34x_device {
 	struct mutex io_mutex;
-	struct mutex ops_mutex;
 	struct usb_device *usb_dev; /* usb device */
 	struct usb_interface *intf; /* usb interface */
 
@@ -343,6 +335,8 @@ struct ch34x_device {
 	int transmitting;
 	unsigned int susp_count; /* number of suspended interfaces */
 	bool disconnecting; /* device is being disconnected */
+	bool components_bound;
+	bool resetting;
 	spinlock_t write_lock;
 
 	int errors;
@@ -357,7 +351,6 @@ struct ch34x_device {
 #else
 	struct spi_master *master;
 #endif
-	struct spi_device *slaves[CH34X_SPI_MAX_NUM_DEVICES];
 	int slave_num;
 	bool last_cpol; /* last message CPOXL */
 	int cur_speed_hz;
@@ -372,12 +365,10 @@ struct ch34x_device {
 
 	mspi_cfg_ch9341 spicfg_ch9341;
 
-	int id;
-	struct platform_device *spi_pdev;
-
 	struct gpio_chip gpio;
 	u8 gpio_num;
 
+	struct ch34x_pin_config pin_configs[CH34X_MAX_GPIOS];
 	struct ch34x_pin_config *gpio_pins[CH34X_MAX_GPIOS];
 	char *gpio_names[CH34X_MAX_GPIOS]; /* pin names (gpio_num elements) */
 	int gpio_irq_map
@@ -399,8 +390,16 @@ struct ch34x_device {
 
 	/* I2C controller */
 	struct i2c_adapter adapter;
-	struct i2c_client *client[CH34X_I2C_MAX_NUM_DEVICES];
-	bool i2c_init;
 };
+
+extern struct platform_driver ch34x_gpio_driver;
+extern struct platform_driver ch34x_spi_driver;
+extern struct platform_driver ch34x_i2c_driver;
+extern const struct component_ops ch34x_function_ops;
+
+int ch34x_usb_transfer(struct ch34x_device *ch34x_dev, u8 ch, int out_len,
+		       int in_len);
+bool ch347_func_switch(struct ch34x_device *ch34x_dev, int index);
+int ch34x_irq_check(struct ch34x_device *ch34x_dev, u8 irq);
 
 #endif

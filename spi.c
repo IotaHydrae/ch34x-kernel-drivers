@@ -12,7 +12,9 @@
  *
  */
 
-#include "ch34x_mphsi.h"
+#include <linux/component.h>
+
+#include "ch34x.h"
 
 #define SPI_AUTOPROBE
 #undef SPI_AUTOPROBE
@@ -35,8 +37,7 @@
 #endif
 
 /*
- * Efficiency of CH347T/F SPI transmission switch, users select the appropriate mode by modifying the `#define` statement on line 20;
- * detailed instructions follow.
+ * Select the CH347T/F SPI transmission mode with the defines above.
  * 
  * Quick Speed Mode: #define SPI_QUICK_SPEED, each SPI transmission of all xfers must not exceed 4093 in length and
  * xfer->cs_change no longer works when enabled, multiple SPIs will be automatically merged for transmission.
@@ -62,9 +63,6 @@ MODULE_PARM_DESC(
 
 struct spi_board_info ch34x_spi_devices[CH341_SPI_MAX_NUM_DEVICES];
 
-extern int ch34x_usb_transfer(struct ch34x_device *ch34x_dev, u8 ch,
-			      int out_len, int in_len);
-extern bool ch347_func_switch(struct ch34x_device *ch34x_dev, int index);
 static bool ch347spi_get_hwcfg(struct ch34x_device *ch34x_dev,
 			       stream_hw_cfgs *streamcfg);
 static bool ch347spi_clockinit(struct ch34x_device *ch34x_dev, u8 index);
@@ -73,8 +71,6 @@ static void hwcfg_le_to_cpu(stream_hw_cfgs *hwcfg);
 static bool spicfg_to_hwcfg(mspi_cfgs *spicfg, stream_hw_cfgs *hwcfg);
 static bool ch347spi_init(struct ch34x_device *ch34x_dev,
 			  mspi_cfgs *spicfg);
-extern int ch34x_spi_probe(struct ch34x_device *ch34x_dev);
-extern void ch34x_spi_remove(struct ch34x_device *ch34x_dev);
 static bool ch9341spi_init(struct ch34x_device *ch34x_dev,
 			   mspi_cfg_ch9341 *pspicfg);
 static bool ch9341spi_set_defcs(struct ch34x_device *ch34x_dev, u8 ics);
@@ -2085,25 +2081,40 @@ out:
 	return ret;
 }
 
-int ch34x_spi_probe(struct ch34x_device *ch34x_dev)
+static void ch34x_spi_unregister(struct ch34x_device *ch34x_dev)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+	spi_unregister_controller(ch34x_dev->master);
+#else
+	spi_unregister_master(ch34x_dev->master);
+#endif
+	ch34x_dev->master = NULL;
+}
+
+static int ch34x_spi_platform_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
 	int result;
 #ifdef SPI_AUTOPROBE
-	int gpio_index;
 	struct spi_board_info ch34x_spi_slaves[4] = { 0 };
+	struct spi_device *slave;
+	int gpio_index;
+	int irq;
 #endif
 
-	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
+	if (!ch34x_dev)
+		return -ENODEV;
 
 	DEV_DBG(CH34X_USBDEV, "start");
 
 	/* Allocate a new SPI controller with a pointer to ch34x_device as device data */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	ch34x_dev->master = spi_alloc_host(CH34X_USBDEV,
+	ch34x_dev->master = spi_alloc_host(dev,
 					   sizeof(struct ch34x_device *));
 #else
 	ch34x_dev->master = spi_alloc_master(
-		CH34X_USBDEV, sizeof(struct ch34x_device *));
+		dev, sizeof(struct ch34x_device *));
 #endif
 	if (!ch34x_dev->master) {
 		DEV_ERR(CH34X_USBDEV, "SPI controller allocation failed");
@@ -2180,14 +2191,14 @@ int ch34x_spi_probe(struct ch34x_device *ch34x_dev)
 	if ((result = spi_register_controller(ch34x_dev->master))) {
 		DEV_ERR(CH34X_USBDEV, "Could not register SPI controller");
 		spi_controller_put(ch34x_dev->master);
-		ch34x_dev->master = 0;
+		ch34x_dev->master = NULL;
 		return result;
 	}
 #else
 	if ((result = spi_register_master(ch34x_dev->master))) {
 		DEV_ERR(CH34X_USBDEV, "Could not register SPI controller");
 		spi_master_put(ch34x_dev->master);
-		ch34x_dev->master = 0;
+		ch34x_dev->master = NULL;
 		return result;
 	}
 #endif
@@ -2241,16 +2252,18 @@ int ch34x_spi_probe(struct ch34x_device *ch34x_dev)
 	 * gpio_index = 505;
 	 * ch34x_spi_slaves[0].irq = gpio_to_irq(gpio_index);
 	 * 
-	 * Note: If the I2C device driver does not require interrupt I/O, ignore the above instructions!
+	 * Note: If the SPI device driver does not require interrupt I/O, ignore the above instructions!
 	 */
 	gpio_index = 1;
-	ch34x_spi_slaves[0].irq =
-		gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
+	if (gpio_index < ch34x_dev->gpio_num) {
+		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
+		if (irq > 0)
+			ch34x_spi_slaves[0].irq = irq;
+	}
 
 	/* Create and register a new SPI device */
-	ch34x_dev->slaves[0] =
-		spi_new_device(ch34x_dev->master, &ch34x_spi_slaves[0]);
-	if (ch34x_dev->slaves[0]) {
+	slave = spi_new_device(ch34x_dev->master, &ch34x_spi_slaves[0]);
+	if (slave) {
 		DEV_INFO(CH34X_USBDEV, "SPI device spi%d.%d created",
 			 ch34x_spi_slaves[0].bus_num,
 			 ch34x_spi_slaves[0].chip_select);
@@ -2262,28 +2275,43 @@ int ch34x_spi_probe(struct ch34x_device *ch34x_dev)
 
 #endif
 
+	platform_set_drvdata(pdev, ch34x_dev);
+	result = component_add(dev, &ch34x_function_ops);
+	if (result) {
+		platform_set_drvdata(pdev, NULL);
+		ch34x_spi_unregister(ch34x_dev);
+		return result;
+	}
+
 	DEV_DBG(CH34X_USBDEV, "done");
 
 	return 0;
 }
 
-void ch34x_spi_remove(struct ch34x_device *ch34x_dev)
-{
-	int i;
-
-	CHECK_PARAM(ch34x_dev);
-
-	for (i = 0; i < ch34x_dev->slave_num; i++)
-		if (ch34x_dev->slaves[i])
-			spi_unregister_device(ch34x_dev->slaves[i]);
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	if (ch34x_dev->master)
-		spi_unregister_controller(ch34x_dev->master);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+static void ch34x_spi_platform_remove(struct platform_device *pdev)
 #else
-	if (ch34x_dev->master)
-		spi_unregister_master(ch34x_dev->master);
+static int ch34x_spi_platform_remove(struct platform_device *pdev)
 #endif
+{
+	struct ch34x_device *ch34x_dev = platform_get_drvdata(pdev);
 
-	return;
+	component_del(&pdev->dev, &ch34x_function_ops);
+	ch34x_spi_unregister(ch34x_dev);
+	platform_set_drvdata(pdev, NULL);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+	return 0;
+#endif
 }
+
+struct platform_driver ch34x_spi_driver = {
+	.probe = ch34x_spi_platform_probe,
+	.remove = ch34x_spi_platform_remove,
+	.driver = {
+		.name = CH34X_SPI_CELL,
+		.suppress_bind_attrs = true,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
+#endif
+	},
+};

@@ -12,7 +12,9 @@
  *
  */
 
-#include "ch34x_mphsi.h"
+#include <linux/component.h>
+
+#include "ch34x.h"
 
 #define SYSFS_GPIO
 #undef SYSFS_GPIO
@@ -25,15 +27,7 @@ MODULE_PARM_DESC(
 
 static int ch347gpio_control(struct ch34x_device *ch34x_dev, u8 *cfg_data,
 			     u8 *status_data);
-extern int ch34x_usb_transfer(struct ch34x_device *ch34x_dev, u8 ch,
-			      int out_len, int in_len);
 static void irq_set_work(struct work_struct *work);
-
-extern int ch34x_irq_check(struct ch34x_device *ch34x_dev, u8 irq);
-extern int ch34x_irq_probe(struct ch34x_device *ch34x_dev);
-extern void ch34x_irq_remove(struct ch34x_device *ch34x_dev);
-extern int ch34x_mphsi_gpio_probe(struct ch34x_device *ch34x_dev);
-extern void ch34x_mphsi_gpio_remove(struct ch34x_device *ch34x_dev);
 
 static bool ch347_irq_control(struct ch34x_device *ch34x_dev, u8 gpioindex,
 			      bool enable, unsigned int type)
@@ -191,12 +185,14 @@ int ch34x_irq_check(struct ch34x_device *ch34x_dev, u8 irq)
 	return ch34x_handle_simple_irq_compat(ch34x_dev->irq_base + irq);
 }
 
-int ch34x_irq_probe(struct ch34x_device *ch34x_dev)
+static int ch34x_irq_probe(struct ch34x_device *ch34x_dev)
 {
 	int i;
 	int result;
 
 	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
+	if (!ch34x_dev->irq_num)
+		return 0;
 
 	DEV_DBG(CH34X_USBDEV, "Start");
 
@@ -206,21 +202,23 @@ int ch34x_irq_probe(struct ch34x_device *ch34x_dev)
 	ch34x_dev->irq.irq_disable = ch34x_irq_disable;
 	ch34x_dev->irq.irq_set_type = ch34x_irq_set_type;
 
-	if (!ch34x_dev->irq_num)
-		return 0;
-
-	if ((result = irq_alloc_descs(-1, 0, ch34x_dev->irq_num, 0)) < 0) {
+	result = irq_alloc_descs(-1, 0, ch34x_dev->irq_num, 0);
+	if (result < 0) {
 		DEV_ERR(CH34X_USBDEV,
 			"Failed to allocate IRQ descriptors");
 		return result;
 	}
 
 	ch34x_dev->irq_base = result;
+	ch34x_dev->irq_index = 0;
+	raw_spin_lock_init(&ch34x_dev->irq_lock);
+	INIT_DELAYED_WORK(&ch34x_dev->work, irq_set_work);
 
 	DEV_DBG(CH34X_USBDEV, "irq_base=%d", ch34x_dev->irq_base);
 
 	for (i = 0; i < ch34x_dev->irq_num; i++) {
 		ch34x_dev->irq_enabled[i] = false;
+		ch34x_dev->irq_types[i] = IRQ_TYPE_NONE;
 
 		irq_set_chip(ch34x_dev->irq_base + i, &ch34x_dev->irq);
 		irq_set_chip_data(ch34x_dev->irq_base + i, ch34x_dev);
@@ -228,25 +226,19 @@ int ch34x_irq_probe(struct ch34x_device *ch34x_dev)
 				       IRQ_NOREQUEST | IRQ_NOPROBE);
 	}
 
-	raw_spin_lock_init(&ch34x_dev->irq_lock);
-
-	INIT_DELAYED_WORK(&ch34x_dev->work, irq_set_work);
-
 	DEV_DBG(CH34X_USBDEV, "Done");
 
 	return 0;
 }
 
-void ch34x_irq_remove(struct ch34x_device *ch34x_dev)
+static void ch34x_irq_remove(struct ch34x_device *ch34x_dev)
 {
-	CHECK_PARAM(ch34x_dev);
+	if (!ch34x_dev->irq_num)
+		return;
 
 	cancel_delayed_work_sync(&ch34x_dev->work);
-
-	if (ch34x_dev->irq_base)
-		irq_free_descs(ch34x_dev->irq_base, ch34x_dev->irq_num);
-
-	return;
+	irq_free_descs(ch34x_dev->irq_base, ch34x_dev->irq_num);
+	ch34x_dev->irq_base = -1;
 }
 
 static int ch347gpio_control(struct ch34x_device *ch34x_dev, u8 *cfg_data,
@@ -719,7 +711,9 @@ static int ch34x_gpio_to_irq(struct gpio_chip *chip, unsigned offset)
 	CHECK_PARAM_RET(offset < ch34x_dev->gpio_num, -EINVAL);
 
 	irq = ch34x_dev->gpio_irq_map[offset];
-	irq = (irq >= 0 ? ch34x_dev->irq_base + irq : 0);
+	if (irq < 0 || irq >= ch34x_dev->irq_num)
+		return -ENXIO;
+	irq += ch34x_dev->irq_base;
 
 	DEV_DBG(CH34X_USBDEV, "GPIO=%d IRQ=%d", offset, irq);
 
@@ -744,23 +738,53 @@ static void irq_set_work(struct work_struct *work)
 				  ch34x_dev->irq_types[irq]);
 }
 
-int ch34x_mphsi_gpio_probe(struct ch34x_device *ch34x_dev)
+#ifdef SYSFS_GPIO
+static void ch34x_gpio_unexport(struct gpio_chip *gpio, unsigned int count)
+{
+	while (count) {
+		count--;
+		gpiod_unexport(gpio_to_desc(gpio->base + count));
+		gpio_free(gpio->base + count);
+	}
+}
+#endif
+
+static void ch34x_gpio_unregister(struct ch34x_device *ch34x_dev)
 {
 	struct gpio_chip *gpio = &ch34x_dev->gpio;
+
+#ifdef SYSFS_GPIO
+	ch34x_gpio_unexport(gpio, ch34x_dev->gpio_num);
+#endif
+	gpiochip_remove(gpio);
+	ch34x_irq_remove(ch34x_dev);
+}
+
+static int ch34x_gpio_platform_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
+	struct gpio_chip *gpio;
 	int result;
 #ifdef SYSFS_GPIO
 	int i;
 #endif
 
-	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
+	if (!ch34x_dev)
+		return -ENODEV;
+	gpio = &ch34x_dev->gpio;
 
 	DEV_DBG(CH34X_USBDEV, "Start");
 
+	result = ch34x_irq_probe(ch34x_dev);
+	if (result)
+		return result;
+
 	gpio->label = "ch34x-mphsi-gpio";
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-	gpio->parent = &ch34x_dev->usb_dev->dev;
+	gpio->parent = dev;
 #else
-	gpio->dev = &ch34x_dev->usb_dev->dev;
+	gpio->dev = dev;
 #endif
 	gpio->owner = THIS_MODULE;
 	gpio->request = NULL;
@@ -786,8 +810,7 @@ int ch34x_mphsi_gpio_probe(struct ch34x_device *ch34x_dev)
 	{
 		DEV_ERR(CH34X_USBDEV, "Failed to register GPIOs: %d",
 			result);
-		gpio->base = -1;
-		return result;
+		goto remove_irq;
 	}
 
 	DEV_INFO(CH34X_USBDEV, "Registered GPIOs from %d to %d",
@@ -801,43 +824,65 @@ int ch34x_mphsi_gpio_probe(struct ch34x_device *ch34x_dev)
 			DEV_ERR(CH34X_USBDEV,
 				"Failed to allocate pin %d\n",
 				gpio->base + i);
-			return result;
+			goto unexport_pins;
 		}
 		result = gpiod_export(gpio_to_desc(gpio->base + i), true);
 		if (result) {
 			DEV_ERR(CH34X_USBDEV,
 				"Failed to export GPIO pin %d",
 				gpio->base + i);
-			/* Reduce number of GPIOs to avoid crashes during free in case of error */
-			ch34x_dev->gpio_num = i ? i - 1 : 0;
-			return result;
+			gpio_free(gpio->base + i);
+			goto unexport_pins;
 		}
 	}
 #endif
+
+	platform_set_drvdata(pdev, ch34x_dev);
+	result = component_add(dev, &ch34x_function_ops);
+	if (result) {
+		platform_set_drvdata(pdev, NULL);
+		ch34x_gpio_unregister(ch34x_dev);
+		return result;
+	}
 
 	DEV_DBG(CH34X_USBDEV, "Done");
 
 	return 0;
+
+#ifdef SYSFS_GPIO
+unexport_pins:
+	ch34x_gpio_unexport(gpio, i);
+	gpiochip_remove(gpio);
+#endif
+remove_irq:
+	ch34x_irq_remove(ch34x_dev);
+	return result;
 }
 
-void ch34x_mphsi_gpio_remove(struct ch34x_device *ch34x_dev)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+static void ch34x_gpio_platform_remove(struct platform_device *pdev)
+#else
+static int ch34x_gpio_platform_remove(struct platform_device *pdev)
+#endif
 {
-#ifdef SYSFS_GPIO
-	struct gpio_chip *gpio = &ch34x_dev->gpio;
-	int i;
+	struct ch34x_device *ch34x_dev = platform_get_drvdata(pdev);
+
+	component_del(&pdev->dev, &ch34x_function_ops);
+	ch34x_gpio_unregister(ch34x_dev);
+	platform_set_drvdata(pdev, NULL);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+	return 0;
 #endif
-
-	CHECK_PARAM(ch34x_dev);
-
-	if (ch34x_dev->gpio.base >= 0) {
-#ifdef SYSFS_GPIO
-		for (i = 0; i < ch34x_dev->gpio_num; i++) {
-			gpiod_unexport(gpio_to_desc(gpio->base + i));
-			gpiod_put(gpio_to_desc(gpio->base + i));
-		}
-#endif
-		gpiochip_remove(&ch34x_dev->gpio);
-	}
-
-	return;
 }
+
+struct platform_driver ch34x_gpio_driver = {
+	.probe = ch34x_gpio_platform_probe,
+	.remove = ch34x_gpio_platform_remove,
+	.driver = {
+		.name = CH34X_GPIO_CELL,
+		.suppress_bind_attrs = true,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
+#endif
+	},
+};

@@ -12,16 +12,12 @@
  *
  */
 
-#include "ch34x_mphsi.h"
+#include <linux/component.h>
+
+#include "ch34x.h"
 
 #define I2C_AUTOPROBE
 #undef I2C_AUTOPROBE
-
-extern int ch34x_usb_transfer(struct ch34x_device *ch34x_dev, u8 ch,
-			      int out_len, int in_len);
-extern bool ch347_func_switch(struct ch34x_device *ch34x_dev, int index);
-extern int ch34x_mphsi_i2c_probe(struct ch34x_device *ch34x_dev);
-extern void ch34x_mphsi_i2c_remove(struct ch34x_device *ch34x_dev);
 
 static int ch34x_i2c_check_dev(struct ch34x_device *ch34x_dev, u8 addr)
 {
@@ -718,30 +714,49 @@ static int ch34x_mphsi_i2c_setstretch(struct ch34x_device *ch34x_dev,
 	return retval;
 }
 
-void ch34x_mphsi_i2c_remove(struct ch34x_device *ch34x_dev)
+static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 {
-	CHECK_PARAM(ch34x_dev);
-
-	if (ch34x_dev->i2c_init)
-		i2c_del_adapter(&ch34x_dev->adapter);
-
-	return;
-}
-
-int ch34x_mphsi_i2c_probe(struct ch34x_device *ch34x_dev)
-{
+	struct device *dev = &pdev->dev;
+	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
 	int retval;
 #ifdef I2C_AUTOPROBE
-	int gpio_index;
 	struct i2c_board_info ch34x_i2c_slaves[3] = { 0 };
+	struct i2c_client *client;
+	int gpio_index;
+	int irq;
 #endif
+
+	if (!ch34x_dev)
+		return -ENODEV;
+
+	if (ch34x_dev->chiptype == CHIP_CH347F &&
+	    !ch347_func_switch(ch34x_dev, 3)) {
+		dev_err(dev, "CH347F switch I2C failed\n");
+		return -EPROTO;
+	}
+
+	retval = ch34x_mphsi_i2c_init(ch34x_dev, I2C_SPEED_100K);
+	if (retval < 0) {
+		dev_err(dev, "Init I2C speed failed\n");
+		return retval;
+	}
+
+	if ((ch34x_dev->chiptype == CHIP_CH347T &&
+	     ch34x_dev->firmver >= 0x0341) ||
+	    ch34x_dev->chiptype == CHIP_CH347F) {
+		retval = ch34x_mphsi_i2c_setstretch(ch34x_dev, false);
+		if (retval < 0) {
+			dev_err(dev, "Set I2C stretch function failed\n");
+			return retval;
+		}
+	}
 
 	/* Setup I2C adapter description */
 	ch34x_dev->adapter.owner = THIS_MODULE;
 	ch34x_dev->adapter.class = 0;
 	ch34x_dev->adapter.algo = &ch34x_i2c_algorithm;
 	ch34x_dev->adapter.algo_data = ch34x_dev;
-	ch34x_dev->adapter.dev.parent = &ch34x_dev->intf->dev;
+	ch34x_dev->adapter.dev.parent = dev;
 	snprintf(ch34x_dev->adapter.name, sizeof(ch34x_dev->adapter.name),
 		 "ch34x-mphsi-i2c at bus %03d device %03d",
 		 ch34x_dev->usb_dev->bus->busnum,
@@ -750,38 +765,8 @@ int ch34x_mphsi_i2c_probe(struct ch34x_device *ch34x_dev)
 	/* Attach to I2C layer */
 	retval = i2c_add_adapter(&ch34x_dev->adapter);
 	if (retval < 0) {
-		dev_err(&ch34x_dev->adapter.dev,
-			"Register I2C controller failed\n");
-		return -ENODEV;
-	}
-	ch34x_dev->i2c_init = true;
-
-	if (ch34x_dev->chiptype == CHIP_CH347F) {
-		retval = ch347_func_switch(ch34x_dev, 3);
-		if (retval < 0) {
-			dev_err(&ch34x_dev->adapter.dev,
-				"CH347F switch I2C failed\n");
-			goto error;
-		}
-	}
-
-	/* Set I2C speed */
-	retval = ch34x_mphsi_i2c_init(ch34x_dev, I2C_SPEED_100K);
-	if (retval < 0) {
-		dev_err(&ch34x_dev->adapter.dev,
-			"Init I2C speed failed\n");
-		goto error;
-	}
-
-	if ((ch34x_dev->chiptype == CHIP_CH347T &&
-	     ch34x_dev->firmver >= 0x0341) ||
-	    (ch34x_dev->chiptype == CHIP_CH347F)) {
-		retval = ch34x_mphsi_i2c_setstretch(ch34x_dev, false);
-		if (retval < 0) {
-			dev_err(&ch34x_dev->adapter.dev,
-				"Set I2C stretch function failed\n");
-			goto error;
-		}
+		dev_err(dev, "Register I2C controller failed\n");
+		return retval;
 	}
 
 	DEV_INFO(CH34X_USBDEV, "I2C controller connected to I2C bus %d",
@@ -802,7 +787,7 @@ int ch34x_mphsi_i2c_probe(struct ch34x_device *ch34x_dev)
 	ch34x_i2c_slaves[0].addr = 0x50;
 
 	/**
-	 * If the SPI device driver uses interrupt I/O, there are two cases:
+	 * If the I2C device driver uses interrupt I/O, there are two cases:
 	 * Case 1: Using extended GPIO of chip as the interrupt I/O
 	 *      The gpio_index variable indicates the hardware GPIO pin index of chip
 	 *      (CH347F: 0-7, corresponding to GPIO0~7; CH347T: 0-2, corresponding to GPIO4/6/7;
@@ -813,30 +798,32 @@ int ch34x_mphsi_i2c_probe(struct ch34x_device *ch34x_dev)
 	 * 
 	 * Example 1: Using GPIO2 of CH347F as the interrupt I/O
 	 * gpio_index = 2;
-	 * ch34x_spi_slaves[0].irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
+	 * ch34x_i2c_slaves[0].irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
 	 * 
 	 * Example 2: Using the SoC's GPIO as the interrupt I/O
 	 * gpio_index = 505;
-	 * ch34x_spi_slaves[0].irq = gpio_to_irq(gpio_index);
+	 * ch34x_i2c_slaves[0].irq = gpio_to_irq(gpio_index);
 	 * 
 	 * Note: If the I2C device driver does not require interrupt I/O, ignore the above instructions!
 	 */
 	gpio_index = 2;
-	ch34x_i2c_slaves[0].irq =
-		gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
+	if (gpio_index < ch34x_dev->gpio_num) {
+		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
+		if (irq > 0)
+			ch34x_i2c_slaves[0].irq = irq;
+	}
 
 	/* Create and register a new I2C device */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
-	ch34x_dev->client[0] = i2c_new_client_device(&ch34x_dev->adapter,
-						     &ch34x_i2c_slaves[0]);
+	client = i2c_new_client_device(&ch34x_dev->adapter,
+				       &ch34x_i2c_slaves[0]);
 #else
-	ch34x_dev->client[0] =
-		i2c_new_device(&ch34x_dev->adapter, &ch34x_i2c_slaves[0]);
+	client = i2c_new_device(&ch34x_dev->adapter, &ch34x_i2c_slaves[0]);
 #endif
-	if (!ch34x_dev->client[0]) {
-		dev_err(&ch34x_dev->adapter.dev,
-			"Add new I2C client failed\n");
-		return -ENODEV;
+	if (IS_ERR_OR_NULL(client)) {
+		dev_err(dev, "Add new I2C client failed\n");
+		retval = client ? PTR_ERR(client) : -ENODEV;
+		goto remove_adapter;
 	}
 
 	/**
@@ -845,9 +832,44 @@ int ch34x_mphsi_i2c_probe(struct ch34x_device *ch34x_dev)
 	*/
 #endif
 
+	platform_set_drvdata(pdev, ch34x_dev);
+	retval = component_add(dev, &ch34x_function_ops);
+	if (retval) {
+		platform_set_drvdata(pdev, NULL);
+		goto remove_adapter;
+	}
+
 	return 0;
 
-error:
-	ch34x_mphsi_i2c_remove(ch34x_dev);
+remove_adapter:
+	i2c_del_adapter(&ch34x_dev->adapter);
 	return retval;
 }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+static void ch34x_i2c_platform_remove(struct platform_device *pdev)
+#else
+static int ch34x_i2c_platform_remove(struct platform_device *pdev)
+#endif
+{
+	struct ch34x_device *ch34x_dev = platform_get_drvdata(pdev);
+
+	component_del(&pdev->dev, &ch34x_function_ops);
+	i2c_del_adapter(&ch34x_dev->adapter);
+	platform_set_drvdata(pdev, NULL);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+	return 0;
+#endif
+}
+
+struct platform_driver ch34x_i2c_driver = {
+	.probe = ch34x_i2c_platform_probe,
+	.remove = ch34x_i2c_platform_remove,
+	.driver = {
+		.name = CH34X_I2C_CELL,
+		.suppress_bind_attrs = true,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
+#endif
+	},
+};

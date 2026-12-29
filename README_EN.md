@@ -1,26 +1,12 @@
-# CH347/CH341/CH339/CH9341 Linux USB to SPI/I2C/GPIO Controller Driver
+# CH347F Linux USB to SPI, I²C, and GPIO Driver
 
 ## 1. Overview
 
-On Android and Linux hosts, native CPU SPI, I2C, and GPIO controller resources are often insufficient or fail to meet application performance requirements. Using the CH347 USB 2.0 high-speed interface chip together with the vendor-provided USB-to-MPHSI (Multi-Protocol High-Speed Serial Interface) controller bus driver (`CH34X-MPHSI-Master`), systems can easily expand SPI/I2C buses, GPIO expanders, and interrupt lines.
+The CH347F adds SPI, I²C, and GPIO with interrupts to a Linux host. This module currently matches only USB ID `1a86:55de`, interface 04, on the CH347F.
 
-Once the driver is operational, it creates new SPI and I2C controllers in the system with independent bus numbers. Native SPI and I2C client device drivers can attach directly to these buses without code modification. The driver also creates corresponding GPIO resources, accessible via sysfs or user-space applications. Other kernel device drivers can also request access to these GPIOs, acquire corresponding IRQ numbers, and register Interrupt Service Routines (ISRs).
+`usb.c` manages USB transfers and hotplug. The MFD framework creates `ch34x-gpio`, `ch34x-spi`, and `ch34x-i2c` platform devices under the same USB interface. Each platform driver registers its controller and reports readiness to the USB parent through the Linux component framework. On disconnect, the USB parent stops transfers and then removes the child devices.
 
-### Supported Chips
-
-- **CH347F/T**: High-Speed USB to UART / JTAG / SPI / I2C / GPIO converter
-- **CH341A/B/C/F/H/T**: Full-Speed USB to UART / SPI / I2C / GPIO converter
-- **CH339W**: High-Speed USB to UART / SPI / I2C / Ethernet / Hub converter
-- **CH9341C**: Full-Speed USB to SPI / I2C / PWM / GPIO converter
-
-*Note: This driver specifically supports SPI, I2C, and GPIO interfaces.
-
-### Driver Features
-
-1. Supports CH347, CH341, CH339, and CH9341 bus converter chips.
-2. Supports expansion of SPI, I2C, GPIO, IRQ, and related functions.
-3. Supports both dynamic allocation and static assignment of SPI/I2C bus numbers, GPIO base numbers, and IRQ numbers.
-4. Supports automatic binding of SPI device drivers.
+The protocol code for CH341, CH347T, CH339W, and CH9341C remains in the tree. These chips are unverified with the MFD changes and USB matching is disabled for them. Their pinouts and operating modes remain as historical hardware reference.
 
 ### 1.1 CH347F SPI Interface
 
@@ -32,7 +18,7 @@ Once the driver is operational, it creates new SPI and I2C controllers in the sy
 |   16    |       MOSI       |          -           |
 |   15    |       MISO       |          -           |
 
-### 1.2 CH347T SPI Interface
+### 1.2 CH347T SPI Interface (Historical Reference)
 
 | **Pin** | **SPI Function** | **Multiplexed GPIO** |
 | :-----: | :--------------: | :------------------: |
@@ -50,7 +36,7 @@ Once the driver is operational, it creates new SPI and I2C controllers in the sy
 - Transfer Width: 8-bit / 16-bit
 - Chip Select: 2 channels (Active High or Active Low)
 
-### 1.3 CH9341C SPI Interface
+### 1.3 CH9341C SPI Interface (Historical Reference)
 
 | **Pin** | **SPI Function** | **Multiplexed GPIO** |
 | :-----: | :--------------: | :------------------: |
@@ -77,23 +63,23 @@ Once the driver is operational, it creates new SPI and I2C controllers in the sy
 |   11    |       SCL        |          -           |
 |   12    |       SDA        |          -           |
 
-### 1.5 CH347T I2C Interface
+### 1.5 CH347T I2C Interface (Historical Reference)
 
 | **Pin** | **I2C Function** | **Multiplexed GPIO** |
 | :-----: | :--------------: | :------------------: |
 |   11    |       SCL        |        GPIO3         |
 |   12    |       SDA        |          -           |
 
-**I2C Clock Rates (CH347F/T):** 20 kHz, 100 kHz, 400 kHz, 750 kHz, and 1 MHz etc. Default initialization is 100 kHz (configurable in `ch34x_mphsi_i2c_init`).
+The CH347F/T hardware supports I²C clocks of 20 kHz, 100 kHz, 400 kHz, 750 kHz, and 1 MHz. The CH347F driver defaults to 100 kHz.
 
-### 1.6 CH9341C I2C Interface
+### 1.6 CH9341C I2C Interface (Historical Reference)
 
 | **Pin** | **I2C Function** | **Multiplexed GPIO** |
 | :-----: | :--------------: | :------------------: |
 |   22    |       SCL        |          -           |
 |   23    |       SDA        |          -           |
 
-**I2C Clock Rates (CH9341C):** 20 kHz, 100 kHz, 400 kHz, and 750 kHz. Default initialization is 100 kHz (configurable in `ch34x_mphsi_i2c_init`).
+The CH9341C hardware supports I²C clocks of 20 kHz, 100 kHz, 400 kHz, and 750 kHz.
 
 ### 1.7 CH347F GPIO Interface
 
@@ -110,7 +96,7 @@ Once the driver is operational, it creates new SPI and I2C controllers in the sy
 
 *Hardware supports GPIO0–GPIO7 without pin multiplexing conflicts against SPI/I2C; all GPIOs are exposed by this driver.*
 
-### 1.8 CH347T GPIO Interface
+### 1.8 CH347T GPIO Interface (Historical Reference)
 
 | **Pin** | **Multiplexed GPIO** | **GPIO Interrupt** |
 | :-----: | :------------------: | :----------------: |
@@ -118,9 +104,9 @@ Once the driver is operational, it creates new SPI and I2C controllers in the sy
 |    2    |        GPIO6         |     Supported      |
 |   13    |        GPIO7         |     Supported      |
 
-*Due to pin sharing with SPI and I2C, the driver only exposes GPIO4, GPIO6, and GPIO7.*
+*Some CH347T GPIOs share pins with SPI and I²C. The previous driver exposed GPIO4, GPIO6, and GPIO7.*
 
-### 1.9 CH9341C GPIO Interface
+### 1.9 CH9341C GPIO Interface (Historical Reference)
 
 | **Pin** | **Multiplexed GPIO** | **GPIO Interrupt** |
 | ------- | -------------------- | ------------------ |
@@ -137,17 +123,19 @@ Once the driver is operational, it creates new SPI and I2C controllers in the sy
 
 ## 2. Driver Build & Operations
 
-- **Build Driver**: Run `make`. Upon successful dynamic compilation, `ch34x_mphsi_master.ko` is generated.
+Building requires headers for the target kernel. The kernel must enable `CONFIG_MFD_CORE`.
 
-- **Load Driver**: Run `sudo make load` or `sudo insmod ch34x_mphsi_master.ko`. SPI bus numbers and GPIO base numbers are automatically assigned by default. Specific values can be passed via parameters:
+- **Build Driver**: Run `make`. Upon successful dynamic compilation, `ch34x-mfd.ko` is generated.
+
+- **Load Driver**: Run `sudo make load` or `sudo insmod ch34x-mfd.ko`. SPI bus numbers and GPIO base numbers are automatically assigned by default. Specific values can be passed via parameters:
 
   Bash
 
   ```
-  sudo insmod ch34x_mphsi_master.ko spi_bus_num=3 gpio_base_num=60
+  sudo insmod ch34x-mfd.ko spi_bus_num=3 gpio_base_num=60
   ```
 
-- **Unload Driver**: Run `sudo make unload` or `sudo rmmod ch34x_mphsi_master.ko`.
+- **Unload Driver**: Run `sudo make unload` or `sudo rmmod ch34x-mfd`.
 
 - **Install (Auto-load on boot)**: Run `sudo make install`.
 
@@ -155,7 +143,7 @@ Once the driver is operational, it creates new SPI and I2C controllers in the sy
 
 **Hardware Verification:**
 
-Ensure the USB device is plugged in and recognized using `lsusb` (Vendor VID is `0x1A86`) or `dmesg`. Once loaded properly, check device node paths via `ls /sys/class/spi_master` and `ls /sys/class/gpio`.
+Use `lsusb` to check that the CH347F enumerates as `1a86:55de`. Check `dmesg` and `/sys/bus/usb/drivers/mphsi-ch34x/` to confirm the driver bound to the interface. The three MFD devices appear below that interface. Check `/sys/class/spi_master/`, `/sys/bus/i2c/devices/`, and `/sys/class/gpio/` for the corresponding controllers.
 
 ## 3. Interface Applications
 
@@ -163,7 +151,7 @@ Ensure the USB device is plugged in and recognized using `lsusb` (Vendor VID is 
 
 Because this extended SPI master controller is not an internal SoC hardware block, its resources cannot be declared directly in the Device Tree Source (DTS). Instead, the driver supports auto-matching via hardcoded device definitions, achieving the same result as DTS-based probing.
 
-Enable auto-probing in `ch34x_mphsi_master_spi.c`:
+The example SPI device is disabled by default. To enable it, comment out `#undef SPI_AUTOPROBE` in `spi.c` and rebuild.
 
 ```
 #define SPI_AUTOPROBE
@@ -172,71 +160,34 @@ Enable auto-probing in `ch34x_mphsi_master_spi.c`:
 
 #### 3.1.1 Adding an SPI Slave Device
 
-Locate the following code in `ch34x_mphsi_master_spi.c`:
+Set the device name, chip select, clock, and mode in `ch34x_spi_platform_probe()`. This example uses chip select 0, a 3 MHz clock, and GPIO1 on the CH347F as the interrupt. Omit the IRQ setup if the device does not use an interrupt. For a host GPIO, pass its GPIO number to `gpio_to_irq()`.
 
-```
-int ch34x_spi_probe(struct ch34x_device *ch34x_dev)
+```c
+static int ch34x_spi_platform_probe(struct platform_device *pdev)
 {
-    ...
+	struct device *dev = &pdev->dev;
+	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
+	/* ... */
 #ifdef SPI_AUTOPROBE
-	/************************** Create SPI device #1 **************************/
+	struct spi_board_info ch34x_spi_slaves[4] = { 0 };
+	struct spi_device *slave;
+	int gpio_index = 1, irq;
+
 	ch34x_spi_slaves[0].bus_num = ch34x_dev->master->bus_num;
-	/*
-	 * The modalias parameter should match with the driver name of SPI device driver, such as:
-	 *
-	 * static struct spi_driver spidev_spi_driver = {
-	 *     .driver = {
-	 *         .name = "spidev",
-	 *         ...
-	 *     },
-	 *     ...
-	 * }
-	 */
 	strcpy(ch34x_spi_slaves[0].modalias, "spidev");
 	ch34x_spi_slaves[0].chip_select = 0;
-	ch34x_spi_slaves[0].max_speed_hz =
-		3000000; /* SPI clock frequency */
-	ch34x_spi_slaves[0].mode = SPI_MODE_0; /* SPI mode */
-
-	/**
-	 * If the SPI device driver uses interrupt I/O, there are two cases:
-	 * Case 1: Using extended GPIO of chip as the interrupt I/O
-	 *      The gpio_index variable indicates the hardware GPIO pin index of chip
-	 *      (CH347F: 0-7, corresponding to GPIO0~7; CH347T: 0-2, corresponding to GPIO4/6/7;
-	 *       CH9341C: 0/1/2/7/8/9, corresponding to GPIO0/1/2/7/8/9)
-	 * Case 2: Using the SoC's GPIO as the interrupt I/O
-	 *      The gpio_index variable indicates the corresponding GPIO number.
-	 *      Generally, you can view the gpiochip/base+index value in the system's /sys/class/gpio directory
-	 * 
-	 * Example 1: Using GPIO1 of CH347F as the interrupt I/O
-	 * gpio_index = 1;
-	 * ch34x_spi_slaves[0].irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-	 * 
-	 * Example 2: Using the SoC's GPIO as the interrupt I/O
-	 * gpio_index = 505;
-	 * ch34x_spi_slaves[0].irq = gpio_to_irq(gpio_index);
-	 * 
-	 * Note: If the I2C device driver does not require interrupt I/O, ignore the above instructions!
-	 */
-	gpio_index = 1;
-	ch34x_spi_slaves[0].irq =
-		gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-
-	/* Create and register a new SPI device */
-	ch34x_dev->slaves[0] =
-		spi_new_device(ch34x_dev->master, &ch34x_spi_slaves[0]);
-	if (ch34x_dev->slaves[0]) {
-		DEV_INFO(CH34X_USBDEV, "SPI device spi%d.%d created",
-			 ch34x_spi_slaves[0].bus_num,
-			 ch34x_spi_slaves[0].chip_select);
+	ch34x_spi_slaves[0].max_speed_hz = 3000000;
+	ch34x_spi_slaves[0].mode = SPI_MODE_0;
+	if (gpio_index < ch34x_dev->gpio_num) {
+		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
+		if (irq > 0)
+			ch34x_spi_slaves[0].irq = irq;
 	}
-
-	/**
-	* You can continue creating SPI devices with similar code and configuration as above.
-	*/
-
+	slave = spi_new_device(ch34x_dev->master, &ch34x_spi_slaves[0]);
+	if (slave)
+		dev_info(dev, "SPI device %s created\n", dev_name(&slave->dev));
 #endif
-    ...
+	return 0;
 }
 ```
 
@@ -252,7 +203,7 @@ User-space applications can communicate via the standard `spidev` driver:
 
 #### 3.2.2 Verification & Operations
 
-After loading the driver, nodes will appear under `/dev/`:
+Once an SPI device is created and bound to `spidev`, its node appears under `/dev/`.
 
 ```
 root@user:/dev# ls /dev/spidev*
@@ -261,19 +212,21 @@ root@user:/dev# ls /dev/spidev*
 
 Naming format: `/dev/spidev<bus>.<cs>`, where `<bus>` is the dynamically assigned SPI bus number and `<cs>` is the chip select index.
 
-*Starting from Linux 5.15, explicit binding is required to expose devices under `/dev/` (e.g., slave 1 on bus 0):*
+An unbound device can be bound manually. This example uses chip select 1 on bus 0.
 
 ```
 echo spidev > /sys/class/spi_master/spi0/spi0.1/driver_override
 echo spi0.1 > /sys/bus/spi/drivers/spidev/bind
 ```
 
-To bind all devices managed by `ch34x_mphsi_master` at once:
+To bind the unbound SPI devices on this driver to `spidev`, run the following in a root shell.
 
-```
-for i in /sys/bus/usb/drivers/mphsi-ch34x/*/spi_master/spi*/spi*.*; do
-    echo spidev > $i/driver_override
-    echo $(basename $i) > /sys/bus/spi/drivers/spidev/bind
+```sh
+for spi_device in /sys/bus/usb/drivers/mphsi-ch34x/*/ch34x-spi.*/spi_master/spi*/spi*.*; do
+    [ -e "$spi_device/driver_override" ] || continue
+    [ -L "$spi_device/driver" ] && continue
+    echo spidev > "$spi_device/driver_override"
+    echo "${spi_device##*/}" > /sys/bus/spi/drivers/spidev/bind
 done
 ```
 
@@ -301,76 +254,41 @@ int status = ioctl(spi, SPI_IOC_MESSAGE(1), &spi_trans);
 
 ### 3.3 Matching I2C Device Drivers
 
-Similar to SPI, the extended I2C adapter can match drivers without DTS. Enable auto-probing in `ch34x_mphsi_master_i2c.c`:
+The example I²C device is disabled by default. To enable it, comment out `#undef I2C_AUTOPROBE` in `i2c.c` and rebuild.
 
 ```
 #define I2C_AUTOPROBE
 //#undef I2C_AUTOPROBE
 ```
 
-If the client driver provides an `id_table`, configure the matching entry inside `ch34x_mphsi_i2c_probe`:
+If the target driver provides an `id_table`, use a matching device name in `ch34x_i2c_platform_probe()`. This example configures an `at24` at address `0x50` and uses GPIO2 on the CH347F when an interrupt is needed.
 
-```
-int ch34x_mphsi_i2c_probe(struct ch34x_device *ch34x_dev)
+```c
+static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 {
-    ...
+	struct device *dev = &pdev->dev;
+	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
+	/* ... */
 #ifdef I2C_AUTOPROBE
-	/*
-	 * The modalias parameter should match with the driver name of I2C device driver, such as:
-	 * 
-	 * static const struct i2c_device_id at24_ids[] = {
-	 *     { "at24", 0 },
-	 * };
-	 * 
-	 */
+	struct i2c_board_info ch34x_i2c_slaves[3] = { 0 };
+	struct i2c_client *client;
+	int gpio_index = 2, irq;
+
 	strcpy(ch34x_i2c_slaves[0].type, "at24");
-	/* I2C device address, generally specified by the device side, can be obtained using i2c-tools */
 	ch34x_i2c_slaves[0].addr = 0x50;
-
-	/**
-	 * If the SPI device driver uses interrupt I/O, there are two cases:
-	 * Case 1: Using extended GPIO of chip as the interrupt I/O
-	 *      The gpio_index variable indicates the hardware GPIO pin index of chip
-	 *      (CH347F: 0-7, corresponding to GPIO0~7; CH347T: 0-2, corresponding to GPIO4/6/7;
-	 *       CH9341C: 0/1/2/7/8/9, corresponding to GPIO0/1/2/7/8/9)
-	 * Case 2: Using the SoC's GPIO as the interrupt I/O
-	 *      The gpio_index variable indicates the corresponding GPIO number.
-	 *      Generally, you can view the gpiochip/base+index value in the system's /sys/class/gpio directory
-	 * 
-	 * Example 1: Using GPIO2 of CH347F as the interrupt I/O
-	 * gpio_index = 2;
-	 * ch34x_spi_slaves[0].irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-	 * 
-	 * Example 2: Using the SoC's GPIO as the interrupt I/O
-	 * gpio_index = 505;
-	 * ch34x_spi_slaves[0].irq = gpio_to_irq(gpio_index);
-	 * 
-	 * Note: If the I2C device driver does not require interrupt I/O, ignore the above instructions!
-	 */
-	gpio_index = 2;
-	ch34x_i2c_slaves[0].irq =
-		gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-
-	/* Create and register a new I2C device */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
-	ch34x_dev->client[0] = i2c_new_client_device(&ch34x_dev->adapter,
-						     &ch34x_i2c_slaves[0]);
-#else
-	ch34x_dev->client[0] =
-		i2c_new_device(&ch34x_dev->adapter, &ch34x_i2c_slaves[0]);
-#endif
-	if (!ch34x_dev->client[0]) {
-		dev_err(&ch34x_dev->adapter.dev,
-			"Add new I2C client failed\n");
-		return -ENODEV;
+	if (gpio_index < ch34x_dev->gpio_num) {
+		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
+		if (irq > 0)
+			ch34x_i2c_slaves[0].irq = irq;
 	}
-
-	/**
-	* If using a 1-master-to-multiple-slave configuration, 
-	* you can continue adding the above code to create and register more I2C devices.
-	*/
+	client = i2c_new_client_device(&ch34x_dev->adapter,
+				       &ch34x_i2c_slaves[0]);
+	if (IS_ERR_OR_NULL(client)) {
+		retval = client ? PTR_ERR(client) : -ENODEV;
+		goto remove_adapter;
+	}
 #endif
-    ...
+	/* ... */
 }
 ```
 
@@ -397,7 +315,7 @@ Once the I2C controller is registered, standard utilities such as `i2cdetect`, `
 
 ### 3.5 Accessing GPIO from User Space
 
-To export GPIO controllers directly to sysfs, uncomment the following in `ch34x_mphsi_master_gpio.c`:
+Sysfs requires `CONFIG_GPIO_SYSFS` in the target kernel. To export GPIOs automatically during binding, comment out `#undef SYSFS_GPIO` in `gpio.c` and rebuild.
 
 ```
 #define SYSFS_GPIO
@@ -517,7 +435,9 @@ module_exit(ch34x_gpio_exit);
 MODULE_LICENSE("GPL");
 ```
 
-### 3.6 Notes on Chip Operating Modes
+### 3.6 Chip Operating Mode Reference
+
+These modes describe hardware capabilities. The current driver binds only to the CH347F USB interface for SPI, I²C, and GPIO.
 
 - **CH341**: Supports 3 operating modes
   - Mode 0: [UART]
@@ -534,11 +454,5 @@ MODULE_LICENSE("GPL");
   - Mode 0: [UART + SPI + I2C + JTAG + ...]
 - **CH9341C**: Supports 1 operating mode
   - Mode 0: [SPI + I2C + PWM + GPIO]
-
-**Driver Compatibility Summary:**
-
-This driver supports **CH347F**, **CH339W**, **CH9341C**, **CH341 (Mode 1)**, and **CH347T (Mode 1)**.
-
-
 
 For technical support, contact: **tech@wch.cn**
