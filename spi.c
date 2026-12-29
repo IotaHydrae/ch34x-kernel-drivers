@@ -2300,8 +2300,6 @@ struct platform_driver ch34x_spi_driver = {
 	.driver = {
 		.name = CH34X_SPI_CELL,
 		.suppress_bind_attrs = true,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
 		.probe_type = PROBE_FORCE_SYNCHRONOUS,
-#endif
 	},
 };

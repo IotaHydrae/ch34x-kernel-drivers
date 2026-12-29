@@ -541,13 +541,7 @@ static int ch9341gpio_setdirection(struct ch34x_device *ch34x_dev,
 static int ch34x_mphsi_gpio_get_direction(struct gpio_chip *chip,
 					  unsigned offset)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-	struct ch34x_device *ch34x_dev =
-		(struct ch34x_device *)gpiochip_get_data(chip);
-#else
-	struct ch34x_device *ch34x_dev =
-		container_of(chip, struct ch34x_device, gpio);
-#endif
+	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 	int mode;
 	u8 gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
 
@@ -567,13 +561,7 @@ static int ch34x_mphsi_gpio_set_direction(struct gpio_chip *chip,
 					  unsigned offset, bool input,
 					  int value)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-	struct ch34x_device *ch34x_dev =
-		(struct ch34x_device *)gpiochip_get_data(chip);
-#else
-	struct ch34x_device *ch34x_dev =
-		container_of(chip, struct ch34x_device, gpio);
-#endif
+	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 	u8 ienable = 0x00, idirout = 0x00, idataout = 0x00;
 	u8 gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
 
@@ -616,13 +604,7 @@ static int ch34x_mphsi_gpio_direction_output(struct gpio_chip *chip,
 
 static int ch34x_mphsi_gpio_get(struct gpio_chip *chip, unsigned offset)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-	struct ch34x_device *ch34x_dev =
-		(struct ch34x_device *)gpiochip_get_data(chip);
-#else
-	struct ch34x_device *ch34x_dev =
-		container_of(chip, struct ch34x_device, gpio);
-#endif
+	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 	int value;
 	u8 cfg_data[CH347_GPIO_CNT] = { 0 };
 	u8 idir;
@@ -657,14 +639,7 @@ static void ch34x_mphsi_gpio_set(struct gpio_chip *chip, unsigned offset,
 				 int value)
 #endif
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-	struct ch34x_device *ch34x_dev =
-		(struct ch34x_device *)gpiochip_get_data(chip);
-#else
-	struct ch34x_device *ch34x_dev =
-		container_of(chip, struct ch34x_device, gpio);
-#endif
-
+	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 	u8 ienable = 0x00, idirout = 0x00, idataout = 0x00;
 	u8 gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
 	int retval;
@@ -698,13 +673,7 @@ static void ch34x_mphsi_gpio_set(struct gpio_chip *chip, unsigned offset,
 
 static int ch34x_gpio_to_irq(struct gpio_chip *chip, unsigned offset)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-	struct ch34x_device *ch34x_dev =
-		(struct ch34x_device *)gpiochip_get_data(chip);
-#else
-	struct ch34x_device *ch34x_dev =
-		container_of(chip, struct ch34x_device, gpio);
-#endif
+	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 	int irq;
 
 	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
@@ -781,11 +750,7 @@ static int ch34x_gpio_platform_probe(struct platform_device *pdev)
 		return result;
 
 	gpio->label = "ch34x-mphsi-gpio";
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
 	gpio->parent = dev;
-#else
-	gpio->dev = dev;
-#endif
 	gpio->owner = THIS_MODULE;
 	gpio->request = NULL;
 	gpio->free = NULL;
@@ -802,12 +767,8 @@ static int ch34x_gpio_platform_probe(struct platform_device *pdev)
 	gpio->set = ch34x_mphsi_gpio_set;
 	gpio->to_irq = ch34x_gpio_to_irq;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-	if ((result = gpiochip_add_data(gpio, ch34x_dev)))
-#else
-	if ((result = gpiochip_add(gpio)))
-#endif
-	{
+	result = gpiochip_add_data(gpio, ch34x_dev);
+	if (result) {
 		DEV_ERR(CH34X_USBDEV, "Failed to register GPIOs: %d",
 			result);
 		goto remove_irq;
@@ -881,8 +842,6 @@ struct platform_driver ch34x_gpio_driver = {
 	.driver = {
 		.name = CH34X_GPIO_CELL,
 		.suppress_bind_attrs = true,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
 		.probe_type = PROBE_FORCE_SYNCHRONOUS,
-#endif
 	},
 };
