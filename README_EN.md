@@ -6,6 +6,8 @@ The CH347F adds SPI, I²C, and GPIO with interrupts to a Linux host. This module
 
 `usb.c` manages USB transfers and hotplug. MFD creates `ch34x-gpio`, `ch34x-spi`, and `ch34x-i2c` platform devices under the USB interface. The child drivers prepare their controllers during component bind. The USB parent registers the controllers outside the component lock. It registers GPIO and starts USB interrupt reception before registering SPI and I²C. On disconnect it stops transfers, unregisters the controllers, unbinds the components, and removes the child devices.
 
+Each function keeps its controller state in its own source file. The USB driver passes interrupt packets to the GPIO layer for decoding.
+
 The protocol code for CH341 and CH347T remains in the tree. These chips are unverified with the MFD changes and USB matching is disabled for them. Their pinouts and operating modes remain as historical hardware reference.
 
 ### 1.1 CH347F SPI Interface
@@ -121,7 +123,7 @@ Set the device name, chip select, clock, and mode in `ch34x_spi_register()`. Thi
 ```c
 int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 {
-	struct spi_controller *controller = ch34x_dev->master;
+	struct spi_controller *controller = ch34x_dev->spi->controller;
 	struct device *dev = controller->dev.parent;
 	/* ... */
 #ifdef SPI_AUTOPROBE
@@ -134,11 +136,9 @@ int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 	ch34x_spi_slaves[0].chip_select = 0;
 	ch34x_spi_slaves[0].max_speed_hz = 3000000;
 	ch34x_spi_slaves[0].mode = SPI_MODE_0;
-	if (gpio_index < ch34x_dev->gpio_num) {
-		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-		if (irq > 0)
-			ch34x_spi_slaves[0].irq = irq;
-	}
+	irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
+	if (irq > 0)
+		ch34x_spi_slaves[0].irq = irq;
 	slave = spi_new_device(controller, &ch34x_spi_slaves[0]);
 	if (slave)
 		dev_info(dev, "SPI device %s created\n", dev_name(&slave->dev));
@@ -222,7 +222,7 @@ If the target driver provides an `id_table`, use a matching device name in `ch34
 ```c
 int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 {
-	struct i2c_adapter *adapter = &ch34x_dev->adapter;
+	struct i2c_adapter *adapter = ch34x_dev->i2c;
 	struct device *dev = adapter->dev.parent;
 	int retval;
 
@@ -234,11 +234,9 @@ int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 
 	strcpy(ch34x_i2c_slaves[0].type, "at24");
 	ch34x_i2c_slaves[0].addr = 0x50;
-	if (gpio_index < ch34x_dev->gpio_num) {
-		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-		if (irq > 0)
-			ch34x_i2c_slaves[0].irq = irq;
-	}
+	irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
+	if (irq > 0)
+		ch34x_i2c_slaves[0].irq = irq;
 	client = i2c_new_client_device(adapter,
 				       &ch34x_i2c_slaves[0]);
 	if (IS_ERR_OR_NULL(client)) {

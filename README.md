@@ -6,6 +6,8 @@
 
 `usb.c` 管理 USB 传输和拔插。MFD 为同一个 USB 接口创建 `ch34x-gpio`、`ch34x-spi` 和 `ch34x-i2c` 三个 platform 子设备。各子驱动通过 component 框架准备控制器。父驱动在 component 锁外注册控制器，先注册 GPIO 并启动 USB 中断接收，再注册 SPI 和 I²C。拔出时先停止传输，再注销控制器、解绑组件并移除子设备。
 
+SPI、I²C 和 GPIO 的控制器状态分别放在对应的源文件里。USB 驱动把中断报文交给 GPIO 层解析。
+
 CH341 和 CH347T 的协议代码仍保留，本次 MFD 重构未验证这些型号，USB 匹配已关闭。下文涉及其他型号的引脚和工作模式仅作历史硬件参考。
 
 ## 1.1 CH347F SPI接口
@@ -111,7 +113,7 @@ SPI 示例设备默认关闭。若要启用，在 `spi.c` 中注释掉 `#undef S
 ```c
 int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 {
-	struct spi_controller *controller = ch34x_dev->master;
+	struct spi_controller *controller = ch34x_dev->spi->controller;
 	struct device *dev = controller->dev.parent;
 	/* ... */
 #ifdef SPI_AUTOPROBE
@@ -124,11 +126,9 @@ int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 	ch34x_spi_slaves[0].chip_select = 0;
 	ch34x_spi_slaves[0].max_speed_hz = 3000000;
 	ch34x_spi_slaves[0].mode = SPI_MODE_0;
-	if (gpio_index < ch34x_dev->gpio_num) {
-		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-		if (irq > 0)
-			ch34x_spi_slaves[0].irq = irq;
-	}
+	irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
+	if (irq > 0)
+		ch34x_spi_slaves[0].irq = irq;
 	slave = spi_new_device(controller, &ch34x_spi_slaves[0]);
 	if (slave)
 		dev_info(dev, "SPI device %s created\n", dev_name(&slave->dev));
@@ -231,7 +231,7 @@ I²C 示例设备默认关闭。若要启用，在 `i2c.c` 中注释掉 `#undef 
 ```c
 int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 {
-	struct i2c_adapter *adapter = &ch34x_dev->adapter;
+	struct i2c_adapter *adapter = ch34x_dev->i2c;
 	struct device *dev = adapter->dev.parent;
 	int retval;
 
@@ -243,11 +243,9 @@ int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 
 	strcpy(ch34x_i2c_slaves[0].type, "at24");
 	ch34x_i2c_slaves[0].addr = 0x50;
-	if (gpio_index < ch34x_dev->gpio_num) {
-		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-		if (irq > 0)
-			ch34x_i2c_slaves[0].irq = irq;
-	}
+	irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
+	if (irq > 0)
+		ch34x_i2c_slaves[0].irq = irq;
 	client = i2c_new_client_device(adapter,
 				       &ch34x_i2c_slaves[0]);
 	if (IS_ERR_OR_NULL(client)) {

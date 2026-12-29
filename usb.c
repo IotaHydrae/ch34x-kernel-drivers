@@ -25,75 +25,20 @@
 
 #include <linux/component.h>
 #include <linux/mfd/core.h>
+#include <linux/platform_device.h>
 
 #include "ch34x.h"
 
 /* Only CH347F is enabled for the MFD/component rewrite. */
 static const struct usb_device_id ch34x_usb_ids[] = {
-	{ USB_DEVICE_INTERFACE_NUMBER(0x1a86, 0x55de, 0x04) }, /* CH347F */
+	{
+		USB_DEVICE_INTERFACE_NUMBER(0x1a86, 0x55de, 0x04),
+		.driver_info = CHIP_CH347F,
+	},
 	{} /* Terminating entry */
 };
 
 MODULE_DEVICE_TABLE(usb, ch34x_usb_ids);
-
-static const struct ch34x_pin_config ch347t_board_config[CH347T_MPHSI_GPIOS] = {
-	{ 15, NULL, 4, GPIO_MODE_OUT, true },
-	{ 2, NULL, 6, GPIO_MODE_IN, true },
-	{ 13, NULL, 7, GPIO_MODE_OUT, true },
-};
-
-static const struct ch34x_pin_config ch347f_board_config[CH347F_MPHSI_GPIOS] = {
-	{ 17, NULL, 0, GPIO_MODE_IN, true },
-	{ 18, NULL, 1, GPIO_MODE_OUT, true },
-	{ 10, NULL, 2, GPIO_MODE_OUT, true },
-	{ 9, NULL, 3, GPIO_MODE_OUT, true },
-	{ 23, NULL, 4, GPIO_MODE_OUT, true },
-	{ 24, NULL, 5, GPIO_MODE_IN, true },
-	{ 25, NULL, 6, GPIO_MODE_OUT, true },
-	{ 26, NULL, 7, GPIO_MODE_OUT, true },
-};
-
-static void ch34x_init_pins(struct ch34x_device *ch34x_dev)
-{
-	const struct ch34x_pin_config *pins;
-	bool has_irqs = false;
-	int i;
-
-	switch (ch34x_dev->chiptype) {
-	case CHIP_CH341:
-		/* Setting out: mosi/out2/sck/cs, in: miso */
-		ch34x_dev->gpio_mask = 0x3f;
-		ch34x_dev->slave_num = CH341_CS_NUM;
-		return;
-	case CHIP_CH347F:
-		pins = ch347f_board_config;
-		ch34x_dev->gpio_num = ARRAY_SIZE(ch347f_board_config);
-		ch34x_dev->slave_num = CH347_CS_NUM;
-		has_irqs = true;
-		break;
-	case CHIP_CH347T:
-		pins = ch347t_board_config;
-		ch34x_dev->gpio_num = ARRAY_SIZE(ch347t_board_config);
-		ch34x_dev->slave_num = CH347_CS_NUM;
-		has_irqs = ch34x_dev->firmver >= 0x0341;
-		break;
-	default:
-		return;
-	}
-
-	/* GPIO direction can change after probe, so give each device its own pins. */
-	for (i = 0; i < ch34x_dev->gpio_num; i++) {
-		ch34x_dev->pin_configs[i] = pins[i];
-		ch34x_dev->gpio_pins[i] = &ch34x_dev->pin_configs[i];
-		ch34x_dev->gpio_names[i] = pins[i].name;
-		if (has_irqs) {
-			ch34x_dev->gpio_irq_map[i] = i;
-			ch34x_dev->irq_gpio_map[i] = i;
-		}
-	}
-	if (has_irqs)
-		ch34x_dev->irq_num = ch34x_dev->gpio_num;
-}
 
 static int ch34x_wb_alloc(struct ch34x_device *ch34x_dev)
 {
@@ -164,26 +109,17 @@ static void ch34x_write_bulk_callback(struct urb *urb)
 	unsigned long flags;
 
 	/* sync/async unlink faults aren't errors */
-	if (urb->status) {
-		if (!(urb->status == -ENOENT ||
-		      urb->status == -ECONNRESET ||
-		      urb->status == -ESHUTDOWN))
-			dev_err(CH34X_USBDEV,
-				"%s: Nonzero write bulk status received: %d\n",
-				__func__, urb->status);
+	if (urb->status && urb->status != -ENOENT &&
+	    urb->status != -ECONNRESET && urb->status != -ESHUTDOWN)
+		dev_err(CH34X_USBDEV, "Bulk write failed: %d\n", urb->status);
 
-		spin_lock(&ch34x_dev->err_lock);
-		ch34x_dev->errors = urb->status;
-		spin_unlock(&ch34x_dev->err_lock);
-	}
 	spin_lock_irqsave(&ch34x_dev->write_lock, flags);
 	ch34x_write_done(ch34x_dev, wb);
 	wake_up_interruptible(&ch34x_dev->wq_send);
 	spin_unlock_irqrestore(&ch34x_dev->write_lock, flags);
 }
 
-int ch34x_usb_transfer(struct ch34x_device *ch34x_dev, u8 ch, int out_len,
-		       int in_len)
+int ch34x_usb_transfer(struct ch34x_device *ch34x_dev, int out_len, int in_len)
 {
 	int retval = 0;
 	int actual = 0;
@@ -199,9 +135,6 @@ int ch34x_usb_transfer(struct ch34x_device *ch34x_dev, u8 ch, int out_len,
 		return -EINVAL;
 
 	if (READ_ONCE(ch34x_dev->disconnecting))
-		return -ENODEV;
-	if ((out_len && ch >= ch34x_dev->bulkout_num) ||
-	    (in_len && ch >= ch34x_dev->bulkin_num))
 		return -ENODEV;
 
 	if (out_len != 0) {
@@ -232,7 +165,7 @@ retry:
 
 		wb->urb->pipe = usb_sndbulkpipe(
 			ch34x_dev->usb_dev,
-			ch34x_dev->bulk_out_endpointAddr[ch]);
+			usb_endpoint_num(ch34x_dev->bulk_out));
 		retval = ch34x_start_wb(ch34x_dev, wb);
 		spin_unlock_irqrestore(&ch34x_dev->write_lock, flags);
 		if (retval)
@@ -257,7 +190,7 @@ retry:
 			ch34x_dev->usb_dev,
 			usb_rcvbulkpipe(
 				ch34x_dev->usb_dev,
-				usb_endpoint_num(ch34x_dev->bulk_in[ch])),
+				usb_endpoint_num(ch34x_dev->bulk_in)),
 			ch34x_dev->bulkin_buf + actual, size - actual,
 			&rlen, 2000);
 		if (retval) {
@@ -291,12 +224,12 @@ static bool ch347_get_chipinfo(struct ch34x_device *ch34x_dev)
 	io[i++] = 0;
 	len = i;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, len, 0) != len)
+	if (ch34x_usb_transfer(ch34x_dev, len, 0) != len)
 		goto exit;
 
 	len = 4 + USB20_CMD_HEADER;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, 0, len) != len)
+	if (ch34x_usb_transfer(ch34x_dev, 0, len) != len)
 		goto exit;
 
 	if (ch34x_dev->bulkin_buf[0] != USB20_CMD_INFO_RD)
@@ -327,12 +260,6 @@ bool ch347_func_switch(struct ch34x_device *ch34x_dev, int index)
 	case 0:
 		io[USB20_CMD_HEADER] = 0x81;
 		break;
-	case 1:
-		io[USB20_CMD_HEADER + 1] = 0x81;
-		break;
-	case 2:
-		io[USB20_CMD_HEADER + 1] = 0x82;
-		break;
 	case 3:
 		io[USB20_CMD_HEADER + 2] = 0x81;
 		io[USB20_CMD_HEADER + 3] = 0x81;
@@ -343,16 +270,16 @@ bool ch347_func_switch(struct ch34x_device *ch34x_dev, int index)
 		io[USB20_CMD_HEADER + 3] = 0x81;
 		break;
 	default:
-		break;
+		goto exit;
 	}
 	len = USB20_CMD_HEADER + 8;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, len, 0) != len)
+	if (ch34x_usb_transfer(ch34x_dev, len, 0) != len)
 		goto exit;
 
 	len = 4;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, 0, len) != len)
+	if (ch34x_usb_transfer(ch34x_dev, 0, len) != len)
 		goto exit;
 
 	if ((ch34x_dev->bulkin_buf[0] != USB20_CMD_FUNC_SWITCH) ||
@@ -379,32 +306,12 @@ static int ch34x_submit_interrupt_locked(struct ch34x_device *ch34x_dev)
 
 static void ch34x_usb_complete_intr_urb(struct urb *urb)
 {
-	struct ch34x_device *ch34x_dev;
+	struct ch34x_device *ch34x_dev = urb->context;
 	unsigned long flags;
-	u8 gpioindex;
-	bool triggered;
-	int i;
-	int gpiocount;
 
-	if (!urb)
-		return;
-	ch34x_dev = urb->context;
-	if (!ch34x_dev)
-		return;
-
-	if (!urb->status && (ch34x_dev->chiptype == CHIP_CH347F ||
-			     ch34x_dev->chiptype == CHIP_CH347T)) {
-		gpiocount = ch34x_dev->chiptype == CHIP_CH347F ?
-			    CH347F_MPHSI_GPIOS : CH347T_MPHSI_GPIOS;
-		for (i = 0; i < gpiocount; i++) {
-			gpioindex = ch34x_dev->gpio_pins[i]->gpioindex;
-			if (gpioindex + 3 >= urb->actual_length)
-				continue;
-			triggered = ch34x_dev->intrin_buf[gpioindex + 3] & BIT(3);
-			if (ch34x_dev->irq_enabled[i] && triggered)
-				ch34x_irq_check(ch34x_dev, i);
-		}
-	}
+	if (!urb->status)
+		ch34x_gpio_handle_interrupt(ch34x_dev, urb->transfer_buffer,
+					    urb->actual_length);
 
 	if (urb->status == -ENOENT || urb->status == -ECONNRESET ||
 	    urb->status == -ESHUTDOWN)
@@ -415,55 +322,48 @@ static void ch34x_usb_complete_intr_urb(struct urb *urb)
 	spin_unlock_irqrestore(&ch34x_dev->write_lock, flags);
 }
 
-static int ch34x_write_buffers_alloc(struct ch34x_device *ch34x_dev)
+static int ch34x_usb_alloc_writes(struct ch34x_device *ch34x_dev)
 {
 	int i;
-	struct ch34x_wb *wb;
 
-	for (wb = &ch34x_dev->wb[0], i = 0; i < CH34X_NW; i++, wb++) {
+	for (i = 0; i < ARRAY_SIZE(ch34x_dev->wb); i++) {
+		struct ch34x_wb *wb = &ch34x_dev->wb[i];
+
 		wb->buf = usb_alloc_coherent(ch34x_dev->usb_dev,
-					     ch34x_dev->writesize,
+					     MAX_BUFFER_LENGTH,
 					     GFP_KERNEL, &wb->dmah);
 		if (!wb->buf)
 			return -ENOMEM;
+
+		wb->urb = usb_alloc_urb(0, GFP_KERNEL);
+		if (!wb->urb)
+			return -ENOMEM;
+
+		wb->instance = ch34x_dev;
+		usb_fill_bulk_urb(wb->urb, ch34x_dev->usb_dev, 0, NULL,
+				  MAX_BUFFER_LENGTH, ch34x_write_bulk_callback, wb);
+		wb->urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
 	}
 	return 0;
-}
-
-static void ch34x_write_buffers_free(struct ch34x_device *ch34x_dev)
-{
-	int i;
-	struct ch34x_wb *wb;
-
-	for (wb = &ch34x_dev->wb[0], i = 0; i < CH34X_NW; i++, wb++) {
-		if (wb->buf)
-			usb_free_coherent(ch34x_dev->usb_dev,
-					  ch34x_dev->writesize, wb->buf,
-					  wb->dmah);
-	}
 }
 
 static void ch34x_usb_free_device(struct ch34x_device *ch34x_dev)
 {
 	int i;
 
-	if (!ch34x_dev)
-		return;
+	usb_free_urb(ch34x_dev->intr_urb);
+	kfree(ch34x_dev->intrin_buf);
+	for (i = ARRAY_SIZE(ch34x_dev->wb) - 1; i >= 0; i--) {
+		struct ch34x_wb *wb = &ch34x_dev->wb[i];
 
-	if (ch34x_dev->bulkout_buf)
-		kfree(ch34x_dev->bulkout_buf);
-	if (ch34x_dev->bulkin_buf)
-		kfree(ch34x_dev->bulkin_buf);
-	if (ch34x_dev->intrin_buf)
-		kfree(ch34x_dev->intrin_buf);
-
-	if (ch34x_dev->intr_urb)
-		usb_free_urb(ch34x_dev->intr_urb);
-	for (i = 0; i < CH34X_NW; i++) {
-		if (ch34x_dev->wb[i].urb)
-			usb_free_urb(ch34x_dev->wb[i].urb);
+		usb_free_urb(wb->urb);
+		if (wb->buf)
+			usb_free_coherent(ch34x_dev->usb_dev, MAX_BUFFER_LENGTH,
+					  wb->buf, wb->dmah);
 	}
-	ch34x_write_buffers_free(ch34x_dev);
+
+	kfree(ch34x_dev->bulkout_buf);
+	kfree(ch34x_dev->bulkin_buf);
 	usb_set_intfdata(ch34x_dev->intf, NULL);
 	usb_put_dev(ch34x_dev->usb_dev);
 	kfree(ch34x_dev);
@@ -491,14 +391,7 @@ static void ch34x_stop_transport(struct ch34x_device *ch34x_dev)
 
 static int ch34x_bind_components(struct device *dev)
 {
-	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev);
-	int ret;
-
-	ret = component_bind_all(dev, ch34x_dev);
-	if (!ret)
-		WRITE_ONCE(ch34x_dev->components_bound, true);
-
-	return ret;
+	return component_bind_all(dev, dev_get_drvdata(dev));
 }
 
 static void ch34x_unbind_components(struct device *dev)
@@ -511,7 +404,6 @@ static void ch34x_unbind_components(struct device *dev)
 	/* The completion handler can dispatch through the GPIO IRQ chip. */
 	usb_kill_urb(ch34x_dev->intr_urb);
 	component_unbind_all(dev, ch34x_dev);
-	WRITE_ONCE(ch34x_dev->components_bound, false);
 }
 
 static const struct component_master_ops ch34x_component_ops = {
@@ -545,11 +437,9 @@ static int ch34x_register_controllers(struct ch34x_device *ch34x_dev)
 	bool spi_registered = false;
 	int ret;
 
-	if (ch34x_dev->gpio_num) {
-		ret = ch34x_gpio_register(ch34x_dev);
-		if (ret)
-			return ret;
-	}
+	ret = ch34x_gpio_register(ch34x_dev);
+	if (ret)
+		return ret;
 
 	/* A peripheral probe may need GPIO interrupts to complete. */
 	spin_lock_irq(&ch34x_dev->write_lock);
@@ -572,37 +462,30 @@ stop_transport:
 	ch34x_stop_transport(ch34x_dev);
 	if (spi_registered)
 		ch34x_spi_unregister(ch34x_dev);
-	if (ch34x_dev->gpio_num)
-		ch34x_gpio_unregister(ch34x_dev);
+	ch34x_gpio_unregister(ch34x_dev);
 	return ret;
 }
 
 static int ch34x_add_function_devices(struct ch34x_device *ch34x_dev)
 {
 	struct device *parent = CH34X_USBDEV;
-	const struct mfd_cell *cells = ch34x_cells;
-	int num_cells = ARRAY_SIZE(ch34x_cells);
 	struct ch34x_component_match *criteria;
 	struct component_match *match = NULL;
 	int i, ret;
 
-	if (!ch34x_dev->gpio_num) {
-		cells++;
-		num_cells--;
-	}
-
-	criteria = devm_kcalloc(parent, num_cells, sizeof(*criteria), GFP_KERNEL);
+	criteria = devm_kcalloc(parent, ARRAY_SIZE(ch34x_cells), sizeof(*criteria),
+				GFP_KERNEL);
 	if (!criteria)
 		return -ENOMEM;
 
 	/* Populate components first so an initial bind error reaches USB probe. */
-	ret = mfd_add_hotplug_devices(parent, cells, num_cells);
+	ret = mfd_add_hotplug_devices(parent, ch34x_cells, ARRAY_SIZE(ch34x_cells));
 	if (ret)
 		return ret;
 
-	for (i = 0; i < num_cells; i++) {
+	for (i = 0; i < ARRAY_SIZE(ch34x_cells); i++) {
 		criteria[i].parent = parent;
-		criteria[i].name = cells[i].name;
+		criteria[i].name = ch34x_cells[i].name;
 		component_match_add(parent, &match, ch34x_compare_component,
 				    &criteria[i]);
 	}
@@ -615,7 +498,7 @@ static int ch34x_add_function_devices(struct ch34x_device *ch34x_dev)
 					      match);
 	if (ret)
 		goto remove_devices;
-	if (!READ_ONCE(ch34x_dev->components_bound)) {
+	if (!ch34x_dev->gpio || !ch34x_dev->spi || !ch34x_dev->i2c) {
 		dev_err(parent, "CH34x function drivers did not bind\n");
 		ret = -ENODEV;
 		goto del_master;
@@ -666,153 +549,101 @@ static void ch34x_put_platform_drivers(void)
 	mutex_unlock(&ch34x_platform_lock);
 }
 
+static int ch34x_usb_find_endpoints(struct ch34x_device *ch34x_dev)
+{
+	struct usb_host_interface *alt = ch34x_dev->intf->cur_altsetting;
+	int i;
+
+	for (i = 0; i < alt->desc.bNumEndpoints; i++) {
+		struct usb_endpoint_descriptor *ep = &alt->endpoint[i].desc;
+
+		if (!ch34x_dev->bulk_in && usb_endpoint_is_bulk_in(ep))
+			ch34x_dev->bulk_in = ep;
+		else if (!ch34x_dev->bulk_out && usb_endpoint_is_bulk_out(ep))
+			ch34x_dev->bulk_out = ep;
+		else if (usb_endpoint_is_int_in(ep))
+			ch34x_dev->intr_in = ep;
+	}
+
+	if (!ch34x_dev->bulk_in || !ch34x_dev->bulk_out)
+		return -ENODEV;
+
+	return 0;
+}
+
+static int ch34x_usb_alloc_transfer_buffers(struct ch34x_device *ch34x_dev)
+{
+	const struct usb_endpoint_descriptor *ep = ch34x_dev->intr_in;
+	struct usb_device *usb_dev = ch34x_dev->usb_dev;
+	int ret;
+
+	ch34x_dev->bulkin_buf = kmalloc(MAX_BUFFER_LENGTH, GFP_KERNEL);
+	ch34x_dev->bulkout_buf = kmalloc(MAX_BUFFER_LENGTH, GFP_KERNEL);
+	if (!ch34x_dev->bulkin_buf || !ch34x_dev->bulkout_buf)
+		return -ENOMEM;
+
+	ret = ch34x_usb_alloc_writes(ch34x_dev);
+	if (ret || !ep)
+		return ret;
+
+	ch34x_dev->intrin_buf = kmalloc(CH347_USB_MAX_INTR_SIZE, GFP_KERNEL);
+	ch34x_dev->intr_urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!ch34x_dev->intrin_buf || !ch34x_dev->intr_urb)
+		return -ENOMEM;
+
+	usb_fill_int_urb(ch34x_dev->intr_urb, usb_dev,
+			 usb_rcvintpipe(usb_dev, usb_endpoint_num(ep)),
+			 ch34x_dev->intrin_buf, CH347_USB_MAX_INTR_SIZE,
+			 ch34x_usb_complete_intr_urb, ch34x_dev, ep->bInterval);
+	return 0;
+}
+
+static int ch34x_usb_init_chip(struct ch34x_device *ch34x_dev)
+{
+	if (!ch347_get_chipinfo(ch34x_dev))
+		return -EPROTO;
+
+	if (!ch347_func_switch(ch34x_dev, 4))
+		return -EPROTO;
+
+	dev_dbg(CH34X_USBDEV, "Firmware version: 0x%x\n", ch34x_dev->firmver);
+	return 0;
+}
+
 static int ch34x_usb_probe(struct usb_interface *intf,
 			   const struct usb_device_id *id)
 {
-	struct usb_device *usb_dev =
-		usb_get_dev(interface_to_usbdev(intf));
-	struct usb_endpoint_descriptor *endpoint;
-	struct usb_host_interface *iface_desc;
 	struct ch34x_device *ch34x_dev;
-	int i, j;
-	int ret, length;
+	int ret;
 
-	ch34x_dev = kzalloc(sizeof(struct ch34x_device), GFP_KERNEL);
-	if (!ch34x_dev) {
-		dev_err(&intf->dev, "%s: Could not allocate device memory\n",
-			__func__);
-		usb_put_dev(usb_dev);
+	ch34x_dev = kzalloc(sizeof(*ch34x_dev), GFP_KERNEL);
+	if (!ch34x_dev)
 		return -ENOMEM;
-	}
 
-	ch34x_dev->usb_dev = usb_dev;
+	ch34x_dev->usb_dev = usb_get_dev(interface_to_usbdev(intf));
 	ch34x_dev->intf = intf;
+	ch34x_dev->chiptype = id->driver_info;
 	usb_set_intfdata(intf, ch34x_dev);
 	mutex_init(&ch34x_dev->io_mutex);
-	spin_lock_init(&ch34x_dev->err_lock);
 	spin_lock_init(&ch34x_dev->write_lock);
 	init_waitqueue_head(&ch34x_dev->wq_send);
-	iface_desc = intf->cur_altsetting;
 
-	for (i = 0; i < iface_desc->desc.bNumEndpoints; i++) {
-		endpoint = &iface_desc->endpoint[i].desc;
-
-		if (usb_endpoint_is_bulk_in(endpoint)) {
-			if (ch34x_dev->bulkin_num == ARRAY_SIZE(ch34x_dev->bulk_in)) {
-				ret = -EINVAL;
-				goto error;
-			}
-			ch34x_dev->bulk_in[ch34x_dev->bulkin_num] =
-				endpoint;
-			ch34x_dev->bulkin_num++;
-		} else if (usb_endpoint_is_bulk_out(endpoint)) {
-			if (ch34x_dev->bulkout_num == ARRAY_SIZE(ch34x_dev->bulk_out)) {
-				ret = -EINVAL;
-				goto error;
-			}
-			ch34x_dev->bulk_out[ch34x_dev->bulkout_num] =
-				endpoint;
-			ch34x_dev->bulk_out_endpointAddr
-				[ch34x_dev->bulkout_num] =
-				endpoint->bEndpointAddress;
-			ch34x_dev->bulkout_num++;
-		} else if (usb_endpoint_is_int_in(endpoint)) {
-			ch34x_dev->intr_in = endpoint;
-		}
-	}
-
-	if (id->idProduct == 0x5512) {
-		ch34x_dev->chiptype = CHIP_CH341;
-		length = CH341_USB_MAX_INTR_SIZE;
-	} else if (id->idProduct == 0x55de) {
-		ch34x_dev->chiptype = CHIP_CH347F;
-		length = CH347_USB_MAX_INTR_SIZE;
-	} else if (id->idProduct == 0x55db) {
-		ch34x_dev->chiptype = CHIP_CH347T;
-		length = CH347_USB_MAX_INTR_SIZE;
-	} else {
-		ret = -ENODEV;
-		goto error;
-	}
-
-	ch34x_dev->bulkin_buf = kmalloc(MAX_BUFFER_LENGTH, GFP_KERNEL);
-	if (!ch34x_dev->bulkin_buf) {
-		dev_err(CH34X_USBDEV, "%s: Could not allocate bulkin buffer\n",
-			__func__);
-		ret = -ENOMEM;
-		goto error;
-	}
-
-	ch34x_dev->bulkout_buf = kmalloc(MAX_BUFFER_LENGTH, GFP_KERNEL);
-	if (!ch34x_dev->bulkout_buf) {
-		dev_err(CH34X_USBDEV, "%s: Could not allocate bulkout buffer\n",
-			__func__);
-		ret = -ENOMEM;
-		goto error;
-	}
-
-	ch34x_dev->writesize = MAX_BUFFER_LENGTH;
-	ret = ch34x_write_buffers_alloc(ch34x_dev);
+	ret = ch34x_usb_find_endpoints(ch34x_dev);
 	if (ret)
-		goto error;
+		goto free_device;
 
-	for (j = 0; j < CH34X_NW; j++) {
-		struct ch34x_wb *wb = &(ch34x_dev->wb[j]);
+	ret = ch34x_usb_alloc_transfer_buffers(ch34x_dev);
+	if (ret)
+		goto free_device;
 
-		wb->urb = usb_alloc_urb(0, GFP_KERNEL);
-		if (!wb->urb) {
-			ret = -ENOMEM;
-			goto error;
-		}
-
-		usb_fill_bulk_urb(wb->urb, ch34x_dev->usb_dev, 0, NULL,
-				  ch34x_dev->writesize,
-				  ch34x_write_bulk_callback, wb);
-		wb->urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
-		wb->instance = ch34x_dev;
-	}
-
-	if (ch34x_dev->chiptype == CHIP_CH347T ||
-	    ch34x_dev->chiptype == CHIP_CH347F) {
-		if (ch347_get_chipinfo(ch34x_dev) == false) {
-			ret = -EPROTO;
-			goto error;
-		}
-		if (ch34x_dev->chiptype == CHIP_CH347F) {
-			if (!ch347_func_switch(ch34x_dev, 4)) {
-				ret = -EPROTO;
-				goto error;
-			}
-		}
-		dev_dbg(CH34X_USBDEV, "%s: Firmware version: 0x%x.\n", __func__,
-			ch34x_dev->firmver);
-	}
-
-	ch34x_init_pins(ch34x_dev);
-
-	if (ch34x_dev->intr_in) {
-		ch34x_dev->intrin_buf = kmalloc(length, GFP_KERNEL);
-		ch34x_dev->intr_urb = usb_alloc_urb(0, GFP_KERNEL);
-		if (!ch34x_dev->intrin_buf || !ch34x_dev->intr_urb) {
-			ret = -ENOMEM;
-			goto error;
-		}
-
-		usb_fill_int_urb(
-			ch34x_dev->intr_urb, ch34x_dev->usb_dev,
-			usb_rcvintpipe(
-				ch34x_dev->usb_dev,
-				usb_endpoint_num(ch34x_dev->intr_in)),
-			ch34x_dev->intrin_buf, length,
-			ch34x_usb_complete_intr_urb, ch34x_dev,
-			ch34x_dev->intr_in->bInterval);
-	}
+	ret = ch34x_usb_init_chip(ch34x_dev);
+	if (ret)
+		goto stop_transport;
 
 	ret = ch34x_get_platform_drivers();
 	if (ret) {
-		dev_err(&intf->dev, "Failed to register function drivers: %d\n",
-			ret);
-		goto error;
+		dev_err(&intf->dev, "Failed to register function drivers: %d\n", ret);
+		goto stop_transport;
 	}
 
 	ret = ch34x_add_function_devices(ch34x_dev);
@@ -823,8 +654,9 @@ static int ch34x_usb_probe(struct usb_interface *intf,
 
 put_platform_drivers:
 	ch34x_put_platform_drivers();
-error:
+stop_transport:
 	ch34x_stop_transport(ch34x_dev);
+free_device:
 	ch34x_usb_free_device(ch34x_dev);
 	return ret;
 }
@@ -884,9 +716,6 @@ static int ch34x_post_reset(struct usb_interface *intf)
 	struct ch34x_device *ch34x_dev = usb_get_intfdata(intf);
 	int ret;
 
-	spin_lock_irq(&ch34x_dev->err_lock);
-	ch34x_dev->errors = -EPIPE;
-	spin_unlock_irq(&ch34x_dev->err_lock);
 	spin_lock_irq(&ch34x_dev->write_lock);
 	ch34x_dev->resetting = false;
 	ret = ch34x_submit_interrupt_locked(ch34x_dev);
@@ -903,8 +732,7 @@ static void ch34x_usb_disconnect(struct usb_interface *intf)
 	ch34x_stop_transport(ch34x_dev);
 	ch34x_i2c_unregister(ch34x_dev);
 	ch34x_spi_unregister(ch34x_dev);
-	if (ch34x_dev->gpio_num)
-		ch34x_gpio_unregister(ch34x_dev);
+	ch34x_gpio_unregister(ch34x_dev);
 	component_master_del(&intf->dev, &ch34x_component_ops);
 	mfd_remove_devices(&intf->dev);
 	ch34x_put_platform_drivers();

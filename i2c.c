@@ -13,6 +13,8 @@
  */
 
 #include <linux/component.h>
+#include <linux/i2c.h>
+#include <linux/platform_device.h>
 
 #include "ch34x.h"
 
@@ -33,7 +35,7 @@ static int ch34x_i2c_check_dev(struct ch34x_device *ch34x_dev, u8 addr)
 	ch34x_dev->bulkout_buf[5] = CH341_CMD_I2C_STM_STO;
 	ch34x_dev->bulkout_buf[6] = CH341_CMD_I2C_STM_END;
 
-	retval = ch34x_usb_transfer(ch34x_dev, CH_ALL, 6, 2);
+	retval = ch34x_usb_transfer(ch34x_dev, 6, 2);
 	if (retval < 0)
 		goto exit;
 
@@ -149,14 +151,14 @@ static int ch341_i2c_stream(struct ch34x_device *ch34x_dev, u32 txlen,
 	len = 0;
 
 	if (rxlen) {
-		len = ch34x_usb_transfer(ch34x_dev, CH_ALL, i, rxlen);
+		len = ch34x_usb_transfer(ch34x_dev, i, rxlen);
 		if (len != rxlen) {
 			retval = -EPROTO;
 			goto error;
 		}
 		memcpy(rxbuf, ch34x_dev->bulkin_buf, rxlen);
 	} else {
-		len = ch34x_usb_transfer(ch34x_dev, CH_ALL, i, 0);
+		len = ch34x_usb_transfer(ch34x_dev, i, 0);
 		if (len != i) {
 			retval = -EPROTO;
 			goto error;
@@ -280,7 +282,7 @@ static int ch347_i2c_stream(struct ch34x_device *ch34x_dev, u32 txlen,
 	len = 0;
 
 	if (rxlen) {
-		len = ch34x_usb_transfer(ch34x_dev, CH_ALL, i,
+		len = ch34x_usb_transfer(ch34x_dev, i,
 					 rxlen + ackbits);
 		if (len != (rxlen + ackbits)) {
 			retval = -EPROTO;
@@ -298,7 +300,7 @@ static int ch347_i2c_stream(struct ch34x_device *ch34x_dev, u32 txlen,
 			ch34x_dev->bulkin_buf + ackbits, len);
 		memcpy(rxbuf, ch34x_dev->bulkin_buf, rxlen);
 	} else {
-		len = ch34x_usb_transfer(ch34x_dev, CH_ALL, i, ackbits);
+		len = ch34x_usb_transfer(ch34x_dev, i, ackbits);
 		if (len != ackbits) {
 			retval = -EPROTO;
 			goto error;
@@ -431,7 +433,7 @@ static int ch34x_mphsi_i2c_init(struct ch34x_device *ch34x_dev, u8 speed)
 	ch34x_dev->bulkout_buf[0] = CH341_CMD_I2C_STREAM;
 	ch34x_dev->bulkout_buf[1] = CH341_CMD_I2C_STM_SET | speed;
 	ch34x_dev->bulkout_buf[2] = CH341_CMD_I2C_STM_END;
-	retval = ch34x_usb_transfer(ch34x_dev, CH_ALL, 3, 0);
+	retval = ch34x_usb_transfer(ch34x_dev, 3, 0);
 	mutex_unlock(&ch34x_dev->io_mutex);
 
 	return retval < 0 ? -EIO : 0;
@@ -455,7 +457,7 @@ static int ch34x_mphsi_i2c_setstretch(struct ch34x_device *ch34x_dev,
 	else
 		ch34x_dev->bulkout_buf[1] = CH347_CMD_I2C_STRETCH_N;
 	ch34x_dev->bulkout_buf[2] = CH341_CMD_I2C_STM_END;
-	retval = ch34x_usb_transfer(ch34x_dev, CH_ALL, 3, 0);
+	retval = ch34x_usb_transfer(ch34x_dev, 3, 0);
 	if (retval < 0)
 		retval = -EIO;
 	else
@@ -468,6 +470,7 @@ static int ch34x_mphsi_i2c_setstretch(struct ch34x_device *ch34x_dev,
 static int ch34x_i2c_bind(struct device *dev, struct device *parent, void *data)
 {
 	struct ch34x_device *ch34x_dev = data;
+	struct i2c_adapter *adapter;
 	int retval;
 
 	if (ch34x_dev->chiptype == CHIP_CH347F &&
@@ -492,23 +495,33 @@ static int ch34x_i2c_bind(struct device *dev, struct device *parent, void *data)
 		}
 	}
 
-	/* Setup I2C adapter description */
-	ch34x_dev->adapter.owner = THIS_MODULE;
-	ch34x_dev->adapter.class = 0;
-	ch34x_dev->adapter.algo = &ch34x_i2c_algorithm;
-	ch34x_dev->adapter.algo_data = ch34x_dev;
-	ch34x_dev->adapter.dev.parent = dev;
-	snprintf(ch34x_dev->adapter.name, sizeof(ch34x_dev->adapter.name),
+	adapter = devm_kzalloc(dev, sizeof(*adapter), GFP_KERNEL);
+	if (!adapter)
+		return -ENOMEM;
+
+	adapter->owner = THIS_MODULE;
+	adapter->algo = &ch34x_i2c_algorithm;
+	adapter->algo_data = ch34x_dev;
+	adapter->dev.parent = dev;
+	snprintf(adapter->name, sizeof(adapter->name),
 		 "ch34x-mphsi-i2c at bus %03d device %03d",
 		 ch34x_dev->usb_dev->bus->busnum,
 		 ch34x_dev->usb_dev->devnum);
-
+	ch34x_dev->i2c = adapter;
 	return 0;
+}
+
+static void ch34x_i2c_unbind(struct device *dev, struct device *parent, void *data)
+{
+	struct ch34x_device *ch34x_dev = data;
+
+	ch34x_dev->i2c = NULL;
 }
 
 int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 {
-	struct device *dev = ch34x_dev->adapter.dev.parent;
+	struct i2c_adapter *adapter = ch34x_dev->i2c;
+	struct device *dev = adapter->dev.parent;
 	int retval;
 #ifdef I2C_AUTOPROBE
 	struct i2c_board_info ch34x_i2c_slaves[3] = { 0 };
@@ -518,14 +531,14 @@ int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 #endif
 
 	/* Attach to I2C layer */
-	retval = i2c_add_adapter(&ch34x_dev->adapter);
+	retval = i2c_add_adapter(adapter);
 	if (retval < 0) {
 		dev_err(dev, "Register I2C controller failed\n");
 		return retval;
 	}
 
 	dev_info(CH34X_USBDEV, "%s: I2C controller connected to I2C bus %d\n",
-		 __func__, ch34x_dev->adapter.nr);
+		 __func__, adapter->nr);
 
 	/* Create I2C slaves */
 #ifdef I2C_AUTOPROBE
@@ -553,7 +566,7 @@ int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 	 * 
 	 * Example 1: Using GPIO2 of CH347F as the interrupt I/O
 	 * gpio_index = 2;
-	 * ch34x_i2c_slaves[0].irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
+	 * ch34x_i2c_slaves[0].irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
 	 * 
 	 * Example 2: Using the SoC's GPIO as the interrupt I/O
 	 * gpio_index = 505;
@@ -562,23 +575,21 @@ int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 	 * Note: If the I2C device driver does not require interrupt I/O, ignore the above instructions!
 	 */
 	gpio_index = 2;
-	if (gpio_index < ch34x_dev->gpio_num) {
-		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-		if (irq > 0)
-			ch34x_i2c_slaves[0].irq = irq;
-	}
+	irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
+	if (irq > 0)
+		ch34x_i2c_slaves[0].irq = irq;
 
 	/* Create and register a new I2C device */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
-	client = i2c_new_client_device(&ch34x_dev->adapter,
+	client = i2c_new_client_device(adapter,
 				       &ch34x_i2c_slaves[0]);
 #else
-	client = i2c_new_device(&ch34x_dev->adapter, &ch34x_i2c_slaves[0]);
+	client = i2c_new_device(adapter, &ch34x_i2c_slaves[0]);
 #endif
 	if (IS_ERR_OR_NULL(client)) {
 		dev_err(dev, "Add new I2C client failed\n");
 		retval = client ? PTR_ERR(client) : -ENODEV;
-		i2c_del_adapter(&ch34x_dev->adapter);
+		i2c_del_adapter(adapter);
 		return retval;
 	}
 
@@ -593,11 +604,12 @@ int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 
 void ch34x_i2c_unregister(struct ch34x_device *ch34x_dev)
 {
-	i2c_del_adapter(&ch34x_dev->adapter);
+	i2c_del_adapter(ch34x_dev->i2c);
 }
 
 static const struct component_ops ch34x_i2c_component_ops = {
 	.bind = ch34x_i2c_bind,
+	.unbind = ch34x_i2c_unbind,
 };
 
 static int ch34x_i2c_platform_probe(struct platform_device *pdev)

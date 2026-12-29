@@ -13,11 +13,88 @@
  */
 
 #include <linux/component.h>
+#include <linux/delay.h>
+#include <linux/list.h>
+#include <linux/platform_device.h>
+#include <linux/spi/spi.h>
 
 #include "ch34x.h"
 
 #define SPI_AUTOPROBE
 #undef SPI_AUTOPROBE
+
+#pragma pack(1)
+
+/* SPI setting structure */
+typedef struct _spi_config {
+	u8 imode; /* 0-3: SPI Mode0/1/2/3 */
+	u8 iclock; /* SPI clock divider value, caculated by driver automatically */
+	u8 ibyteorder; /* 0: LSB, 1: MSB */
+	u16 ispi_rw_interval; /* SPI read and write interval, unit: us */
+	u8 ispi_out_def; /* SPI output data by default while read */
+	u16 ics; /* SPI chip select, valid while BIT7 is 1, low byte: CS0, high byte: CS1 */
+	u8 cs0_polar; /* BIT0：CS0 polar control, 0：low active, 1：high active */
+	u8 cs1_polar; /* BIT0：CS1 polar control, 0：low active, 1：high active */
+	u16 iauto_de_cs; /* automatically undo the CS after operation completed */
+	u16 iactive_delay; /* delay time of read and write operation after setting CS, unit: us */
+	u32 ideactive_delay; /* delay time of read and write operation after canceling CS, unit: us */
+} mspi_cfgs, *mpspi_cfgs;
+
+/* SPI Init structure definition */
+typedef struct _spi_init_typedef {
+	u16 spi_direction; /* Specifies the SPI unidirectional or bidirectional data mode.
+                            This parameter can be a value of @ref SPI_data_direction */
+	u16 spi_mode; /* Specifies the SPI operating mode.
+                            This parameter can be a value of @ref SPI_mode */
+	u16 spi_datasize; /* Specifies the SPI data size.
+                            This parameter can be a value of @ref SPI_data_size */
+	u16 s_spi_cpol; /* Specifies the serial clock steady state.
+                            This parameter can be a value of @ref SPI_Clock_Polarity */
+	u16 s_spi_cpha; /* Specifies the clock active edge for the bit capture.
+                            This parameter can be a value of @ref SPI_Clock_Phase */
+	u16 spi_nss; /* Specifies whether the NSS signal is managed by
+                            hardware (NSS pin) or by software using the SSI bit.
+                            This parameter can be a value of @ref SPI_Slave_Select_management */
+	u16 spi_baudrate_scale; /* Specifies the Baud Rate prescaler value which will be
+                                used to configure the transmit and receive SCK clock.
+                                This parameter can be a value of @ref SPI_BaudRate_Prescaler.
+                                @note The communication clock is derived from the master
+                                clock. The slave clock does not need to be set. */
+	u16 spi_firstbit; /* Specifies whether data transfers start from MSB or LSB bit.
+                            This parameter can be a value of @ref SPI_MSB_LSB_transmission */
+	u16 spi_crc_poly; /* Specifies the polynomial used for the CRC calculation. */
+} spi_init_typedef;
+
+typedef struct _stream_usbcfg {
+	spi_init_typedef spi_initcfg;
+	u16 spi_rw_interval; /* SPI read and write interval, unit: us */
+	u8 spi_outdef; /* SPI output data by default while read */
+	u8 misc_cfg; /* misc option
+                            BIT7: CS0 polar control, 0：low active, 1：high active
+                            BIT6：CS2 polar control, 0：low active, 1：high active
+                            BIT5：I2C clock stretch control, 0：disable 1: enable
+                            BIT4：generates NACK or not when read the last byte for I2C operation
+                            BIT3-0：reserved
+                         */
+	u8 reserved[4]; /* reserved */
+} stream_hw_cfgs, *pstream_hw_cfgs;
+
+#pragma pack()
+
+struct ch34x_spi {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+	struct spi_controller *controller;
+#else
+	struct spi_master *controller;
+#endif
+	mspi_cfgs spicfg;
+	bool last_cpol;
+	int cur_speed_hz;
+	int windex;
+	u8 gpio_io_data;
+};
+
+#define CH341_SPI_GPIO_MASK 0x3f
 
 #define SPI_MEDIUM_SPEED
 
@@ -61,7 +138,6 @@ MODULE_PARM_DESC(
 	spi_bus_num,
 	"SPI controller bus number (if negative, dynamic allocation)");
 
-struct spi_board_info ch34x_spi_devices[CH341_SPI_MAX_NUM_DEVICES];
 
 static bool ch347spi_get_hwcfg(struct ch34x_device *ch34x_dev,
 			       stream_hw_cfgs *streamcfg);
@@ -96,13 +172,13 @@ static void ch341_spi_update_io_data(struct ch34x_device *ch34x_dev)
 {
 	ch34x_dev->bulkout_buf[0] = CH341_CMD_UIO_STREAM;
 	ch34x_dev->bulkout_buf[1] = CH341_CMD_UIO_STM_DIR |
-				    ch34x_dev->gpio_mask;
+				    CH341_SPI_GPIO_MASK;
 	ch34x_dev->bulkout_buf[2] =
 		CH341_CMD_UIO_STM_OUT |
-		(ch34x_dev->gpio_io_data & ch34x_dev->gpio_mask);
+		(ch34x_dev->spi->gpio_io_data & CH341_SPI_GPIO_MASK);
 	ch34x_dev->bulkout_buf[3] = CH341_CMD_UIO_STM_END;
 
-	ch34x_usb_transfer(ch34x_dev, CH_ALL, 4, 0);
+	ch34x_usb_transfer(ch34x_dev, 4, 0);
 }
 
 static void ch341_spi_set_cs(struct spi_device *spi, bool active)
@@ -126,10 +202,10 @@ static void ch341_spi_set_cs(struct spi_device *spi, bool active)
 			CH341_SPI_MAX_NUM_DEVICES - 1);
 	}
 	if (active)
-		ch34x_dev->gpio_io_data &=
+		ch34x_dev->spi->gpio_io_data &=
 			~(1 << spi_get_chipselect(spi, 0));
 	else
-		ch34x_dev->gpio_io_data |=
+		ch34x_dev->spi->gpio_io_data |=
 			(1 << spi_get_chipselect(spi, 0));
 #else
 	if (spi->chip_select >= CH341_SPI_MAX_NUM_DEVICES) {
@@ -139,9 +215,9 @@ static void ch341_spi_set_cs(struct spi_device *spi, bool active)
 			CH341_SPI_MAX_NUM_DEVICES - 1);
 	}
 	if (active)
-		ch34x_dev->gpio_io_data &= ~(1 << spi->chip_select);
+		ch34x_dev->spi->gpio_io_data &= ~(1 << spi->chip_select);
 	else
-		ch34x_dev->gpio_io_data |= (1 << spi->chip_select);
+		ch34x_dev->spi->gpio_io_data |= (1 << spi->chip_select);
 #endif
 
 	ch341_spi_update_io_data(ch34x_dev);
@@ -160,12 +236,12 @@ bool ch347spi_get_hwcfg(struct ch34x_device *ch34x_dev,
 	io[i++] = 1;
 	len = i;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, len, 0) != len)
+	if (ch34x_usb_transfer(ch34x_dev, len, 0) != len)
 		goto exit;
 
 	len = 26 + 3;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, 0, len) != len)
+	if (ch34x_usb_transfer(ch34x_dev, 0, len) != len)
 		goto exit;
 
 	if (streamcfg) {
@@ -191,10 +267,10 @@ bool ch347spi_clockinit(struct ch34x_device *ch34x_dev, u8 index)
 	io[i++] = index;
 	len = i;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, len, 0) != len)
+	if (ch34x_usb_transfer(ch34x_dev, len, 0) != len)
 		goto exit;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, 0, len) != len)
+	if (ch34x_usb_transfer(ch34x_dev, 0, len) != len)
 		goto exit;
 
 	return true;
@@ -322,16 +398,13 @@ bool ch347spi_init(struct ch34x_device *ch34x_dev, mspi_cfgs *spicfg)
 	memcpy(&io[i], &hwcfg, len);
 	len += i;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, len, 0) == len) {
+	if (ch34x_usb_transfer(ch34x_dev, len, 0) == len) {
 		len = USB20_CMD_HEADER + 1;
-		if (ch34x_usb_transfer(ch34x_dev, CH_ALL, 0, len) == len) {
+		if (ch34x_usb_transfer(ch34x_dev, 0, len) == len) {
 			if (ch34x_dev->bulkin_buf[0] != USB20_CMD_SPI_INIT)
 				return false;
 			if (ch34x_dev->bulkin_buf[USB20_CMD_HEADER] == 0) {
-				memcpy(&ch34x_dev->spicfg, spicfg,
-				       sizeof(mspi_cfgs));
-				memcpy(&ch34x_dev->hwcfg, &hwcfg,
-				       sizeof(stream_hw_cfgs));
+				ch34x_dev->spi->spicfg = *spicfg;
 				return true;
 			}
 		}
@@ -396,7 +469,7 @@ bool ch347spi_set_cs(struct ch34x_device *ch34x_dev, u16 ienable_cs,
 	io[2] = (u8)(((i - 3) >> 8) & 0xFF);
 
 	len = i;
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, len, 0) != len)
+	if (ch34x_usb_transfer(ch34x_dev, len, 0) != len)
 		return false;
 
 	return true;
@@ -410,13 +483,13 @@ bool ch347spi_change_cs(struct ch34x_device *ch34x_dev, u8 istatus)
 	int iactive_delay;
 	int ideactive_delay;
 
-	iauto_de_cs = ch34x_dev->spicfg.iauto_de_cs;
-	iactive_delay = ch34x_dev->spicfg.iactive_delay;
-	ideactive_delay = ch34x_dev->spicfg.ideactive_delay;
+	iauto_de_cs = ch34x_dev->spi->spicfg.iauto_de_cs;
+	iactive_delay = ch34x_dev->spi->spicfg.iactive_delay;
+	ideactive_delay = ch34x_dev->spi->spicfg.ideactive_delay;
 	ics = istatus;
 
 	/* CS1 selected */
-	if (ch34x_dev->spicfg.ics & 0x8000) {
+	if (ch34x_dev->spi->spicfg.ics & 0x8000) {
 		ienable_cs = 0x0100;
 		ics = (ics << 8) & 0xFF00;
 		iauto_de_cs = (iauto_de_cs << 8) & 0xFF00;
@@ -451,9 +524,9 @@ static bool ch347_spi_set_cs(struct spi_device *spi, bool active)
 	}
 
 	if (spi_get_chipselect(spi, 0) == 0)
-		ch34x_dev->spicfg.ics = 0x80;
+		ch34x_dev->spi->spicfg.ics = 0x80;
 	else
-		ch34x_dev->spicfg.ics = 0x80 << 8;
+		ch34x_dev->spi->spicfg.ics = 0x80 << 8;
 #else
 	if (spi->chip_select >= CH347_SPI_MAX_NUM_DEVICES) {
 		dev_err(CH34X_USBDEV,
@@ -463,9 +536,9 @@ static bool ch347_spi_set_cs(struct spi_device *spi, bool active)
 	}
 
 	if (spi->chip_select == 0)
-		ch34x_dev->spicfg.ics = 0x80;
+		ch34x_dev->spi->spicfg.ics = 0x80;
 	else
-		ch34x_dev->spicfg.ics = 0x80 << 8;
+		ch34x_dev->spi->spicfg.ics = 0x80 << 8;
 #endif
 
 	return ch347spi_change_cs(ch34x_dev, active ? 0x00 : 0x01);
@@ -502,9 +575,9 @@ static int ch341_spi_bitbang(struct ch34x_device *ch34x_dev,
 	u8 SCK_H = SCK_BIT;
 	u8 SCK_L = 0;
 	u8 CPOL = (spi->mode & SPI_CPOL) ? SCK_BIT : 0;
-	u8 CS_MASK = ch34x_dev->gpio_io_data &
-		     ((1 << ch34x_dev->slave_num) - 1);
-	u8 DATA = ch34x_dev->gpio_io_data & ch34x_dev->gpio_mask;
+	u8 CS_MASK = ch34x_dev->spi->gpio_io_data &
+		     ((1 << CH341_SPI_MAX_NUM_DEVICES) - 1);
+	u8 DATA = ch34x_dev->spi->gpio_io_data & CH341_SPI_GPIO_MASK;
 
 	u8 mode = spi->mode & SPI_MODE_3;
 	bool lsb = spi->mode & SPI_LSB_FIRST;
@@ -542,7 +615,7 @@ static int ch341_spi_bitbang(struct ch34x_device *ch34x_dev,
 		/* SCK=CPOL, MOSI=LOW */
 		io[k++] = CH341_CMD_UIO_STM_OUT | DATA | CS_MASK | CPOL;
 		io[k++] = CH341_CMD_UIO_STM_END;
-		if ((result = ch34x_usb_transfer(ch34x_dev, CH_ALL, k,
+		if ((result = ch34x_usb_transfer(ch34x_dev, k,
 						 8)) < 0)
 			return result;
 
@@ -583,7 +656,7 @@ static int ch341_spi_native(struct ch34x_device *ch34x_dev,
 		}
 		tx += bytes_to_copy;
 
-		result = ch34x_usb_transfer(ch34x_dev, CH_ALL,
+		result = ch34x_usb_transfer(ch34x_dev,
 					    bytes_to_copy + 1,
 					    bytes_to_copy);
 		if (result < 0)
@@ -640,7 +713,7 @@ static int ch347_spi_native(struct ch34x_device *ch34x_dev,
 			tx += bytes_to_copy;
 
 			result = ch34x_usb_transfer(
-				ch34x_dev, CH_ALL,
+				ch34x_dev,
 				bytes_to_copy + USB20_CMD_HEADER, 0);
 			if (result != (bytes_to_copy + USB20_CMD_HEADER)) {
 				result = -EIO;
@@ -648,7 +721,7 @@ static int ch347_spi_native(struct ch34x_device *ch34x_dev,
 			}
 
 			result = ch34x_usb_transfer(
-				ch34x_dev, CH_ALL, 0,
+				ch34x_dev, 0,
 				bytes_to_copy + USB20_CMD_HEADER);
 			if ((result !=
 			     (bytes_to_copy + USB20_CMD_HEADER)) ||
@@ -679,14 +752,14 @@ static int ch347_spi_native(struct ch34x_device *ch34x_dev,
 			tx += bytes_to_copy;
 
 			result = ch34x_usb_transfer(
-				ch34x_dev, CH_ALL,
+				ch34x_dev,
 				bytes_to_copy + USB20_CMD_HEADER, 0);
 			if (result != (bytes_to_copy + USB20_CMD_HEADER)) {
 				result = -EIO;
 				goto exit;
 			}
 
-			result = ch34x_usb_transfer(ch34x_dev, CH_ALL, 0,
+			result = ch34x_usb_transfer(ch34x_dev, 0,
 						    USB20_CMD_HEADER + 1);
 			if ((result != (USB20_CMD_HEADER + 1)) ||
 			    (ch34x_dev->bulkin_buf[USB20_CMD_HEADER] !=
@@ -711,7 +784,7 @@ static int ch347_spi_native(struct ch34x_device *ch34x_dev,
 		ch34x_dev->bulkout_buf[6] = (u8)(len >> 24);
 
 		result = ch34x_usb_transfer(
-			ch34x_dev, CH_ALL,
+			ch34x_dev,
 			bytes_to_copy + USB20_CMD_HEADER, 0);
 		if (result != (bytes_to_copy + USB20_CMD_HEADER)) {
 			result = -EIO;
@@ -722,7 +795,7 @@ static int ch347_spi_native(struct ch34x_device *ch34x_dev,
 			bytes_to_copy = min(len, CH347_SPI_MAX_BULK_SIZE);
 
 			result = ch34x_usb_transfer(
-				ch34x_dev, CH_ALL, 0,
+				ch34x_dev, 0,
 				bytes_to_copy + USB20_CMD_HEADER);
 			if ((result !=
 			     (bytes_to_copy + USB20_CMD_HEADER)) ||
@@ -812,14 +885,14 @@ static int ch347_spi_native_dma(struct ch34x_device *ch34x_dev,
 		}
 
 		result = ch34x_usb_transfer(
-			ch34x_dev, CH_ALL,
+			ch34x_dev,
 			bytes_to_copy + USB20_CMD_HEADER, 0);
 		if (result != (bytes_to_copy + USB20_CMD_HEADER)) {
 			result = -EIO;
 			goto exit;
 		}
 
-		result = ch34x_usb_transfer(ch34x_dev, CH_ALL, 0,
+		result = ch34x_usb_transfer(ch34x_dev, 0,
 					    bytes_to_copy +
 						    USB20_CMD_HEADER);
 		if ((result != (bytes_to_copy + USB20_CMD_HEADER)) ||
@@ -887,10 +960,10 @@ static int ch341_spi_transfer_one_message(struct spi_master *ctrl,
 
 	mutex_lock(&ch34x_dev->io_mutex);
 
-	if (ch34x_dev->last_cpol != cpol) {
-		ch34x_dev->last_cpol = cpol;
-		ch34x_dev->gpio_io_data =
-			(ch34x_dev->gpio_io_data & ~SCK_BIT) |
+	if (ch34x_dev->spi->last_cpol != cpol) {
+		ch34x_dev->spi->last_cpol = cpol;
+		ch34x_dev->spi->gpio_io_data =
+			(ch34x_dev->spi->gpio_io_data & ~SCK_BIT) |
 			(cpol ? SCK_BIT : 0);
 		ch341_spi_update_io_data(ch34x_dev);
 	}
@@ -960,9 +1033,9 @@ static int ch347_spi_build_packet(struct ch34x_device *ch34x_dev,
 	/* SPI output only */
 	if (tx) {
 		/* Fill output buffer with command and output data */
-		memcpy(ch34x_dev->bulkout_buf + ch34x_dev->windex, tx,
+		memcpy(ch34x_dev->bulkout_buf + ch34x_dev->spi->windex, tx,
 		       len);
-		ch34x_dev->windex += len;
+		ch34x_dev->spi->windex += len;
 	} else {
 		dev_err(&spi->dev, "Error transfer has null tx\n");
 		return -EIO;
@@ -995,7 +1068,7 @@ static int ch347_spi_transfer_setup(struct ch34x_device *ch34x_dev,
 	if ((!first_xfer->tx_buf && !first_xfer->rx_buf) ||
 	    (first_xfer->len <= 0) ||
 	    (first_xfer->len > CH34X_SPI_MAX_XFER_SIZE)) {
-		dev_err(&ch34x_dev->master->dev,
+		dev_err(&ch34x_dev->spi->controller->dev,
 			"%s Invalid xfer. len:%d\n", __func__,
 			first_xfer->len);
 		ret = -EPROTO;
@@ -1003,11 +1076,11 @@ static int ch347_spi_transfer_setup(struct ch34x_device *ch34x_dev,
 	}
 
 	if ((first_xfer->speed_hz > 0) &&
-	    (first_xfer->speed_hz != ch34x_dev->cur_speed_hz)) {
-		ch34x_dev->cur_speed_hz = first_xfer->speed_hz;
+	    (first_xfer->speed_hz != ch34x_dev->spi->cur_speed_hz)) {
+		ch34x_dev->spi->cur_speed_hz = first_xfer->speed_hz;
 
 		for (i = 0; i < sizeof(clk_table0) / sizeof(int); i++) {
-			if (clk_table0[i] <= ch34x_dev->cur_speed_hz) {
+			if (clk_table0[i] <= ch34x_dev->spi->cur_speed_hz) {
 				for (j = 0;
 				     j < sizeof(clk_table1) / sizeof(int);
 				     j++) {
@@ -1019,9 +1092,9 @@ static int ch347_spi_transfer_setup(struct ch34x_device *ch34x_dev,
 					clk_table1[clock_index * 8 - 1];
 				if (clock_index == 2)
 					clock_index = 5;
-				ch34x_dev->spicfg.iclock = 7;
+				ch34x_dev->spi->spicfg.iclock = 7;
 				while (scale / 2) {
-					ch34x_dev->spicfg.iclock--;
+					ch34x_dev->spi->spicfg.iclock--;
 					scale /= 2;
 				}
 				break;
@@ -1044,7 +1117,7 @@ static int ch347_spi_transfer_setup(struct ch34x_device *ch34x_dev,
 		}
 
 		/* Init SPI interface */
-		if (ch347spi_init(ch34x_dev, &ch34x_dev->spicfg) ==
+		if (ch347spi_init(ch34x_dev, &ch34x_dev->spi->spicfg) ==
 		    false) {
 			dev_err(CH34X_USBDEV,
 				"%s: Failed to init SPI interface.\n",
@@ -1214,7 +1287,7 @@ out1:
 
 		ch34x_dev->bulkout_buf[0] = USB20_CMD_SPI_RD_WR;
 		bytes_to_xfer += USB20_CMD_HEADER;
-		ch34x_dev->windex = USB20_CMD_HEADER;
+		ch34x_dev->spi->windex = USB20_CMD_HEADER;
 
 		list_for_each_entry(xfer, &msg->transfers, transfer_list) {
 			if ((xfer->tx_buf || xfer->rx_buf) && xfer->len) {
@@ -1264,14 +1337,14 @@ out1:
 				BIT(5) | BIT(4);
 		}
 
-		ret = ch34x_usb_transfer(ch34x_dev, CH_ALL, bytes_to_xfer,
+		ret = ch34x_usb_transfer(ch34x_dev, bytes_to_xfer,
 					 0);
 		if (ret != bytes_to_xfer) {
 			ret = -EIO;
 			goto out;
 		}
 
-		ret = ch34x_usb_transfer(ch34x_dev, CH_ALL, 0,
+		ret = ch34x_usb_transfer(ch34x_dev, 0,
 					 bytes_to_xfer);
 		if (ret != bytes_to_xfer) {
 			ret = -EIO;
@@ -1345,8 +1418,8 @@ static int ch341_spi_setup(struct spi_device *spi)
 
 	mutex_lock(&ch34x_dev->io_mutex);
 
-	if (!(ch34x_dev->gpio_io_data & cs_mask)) {
-		ch34x_dev->gpio_io_data |= cs_mask;
+	if (!(ch34x_dev->spi->gpio_io_data & cs_mask)) {
+		ch34x_dev->spi->gpio_io_data |= cs_mask;
 		ch341_spi_update_io_data(ch34x_dev);
 	}
 
@@ -1450,12 +1523,12 @@ static int ch347_spi_setup(struct spi_device *spi)
 		break;
 	}
 
-	ch34x_dev->cur_speed_hz = spi->max_speed_hz;
+	ch34x_dev->spi->cur_speed_hz = spi->max_speed_hz;
 	if ((ch34x_dev->chiptype == CHIP_CH347T &&
 	     ch34x_dev->firmver >= 0x0341) ||
 	    (ch34x_dev->chiptype == CHIP_CH347F)) {
 		for (i = 0; i < sizeof(clk_table0) / sizeof(int); i++) {
-			if (clk_table0[i] <= ch34x_dev->cur_speed_hz) {
+			if (clk_table0[i] <= ch34x_dev->spi->cur_speed_hz) {
 				for (j = 0;
 				     j < sizeof(clk_table1) / sizeof(int);
 				     j++) {
@@ -1477,7 +1550,7 @@ static int ch347_spi_setup(struct spi_device *spi)
 		}
 	} else {
 		for (i = 0; i < sizeof(clk_table2) / sizeof(int); i++) {
-			if (clk_table2[i] <= ch34x_dev->cur_speed_hz) {
+			if (clk_table2[i] <= ch34x_dev->spi->cur_speed_hz) {
 				scale = clk_table2[i] / clk_table2[7];
 				spicfg.iclock = 7;
 				while (scale / 2) {
@@ -1559,16 +1632,21 @@ exit:
 static int ch34x_spi_bind(struct device *dev, struct device *master, void *data)
 {
 	struct ch34x_device *ch34x_dev = data;
+	struct ch34x_spi *spi;
+
+	spi = devm_kzalloc(dev, sizeof(*spi), GFP_KERNEL);
+	if (!spi)
+		return -ENOMEM;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 	/* The component's devres group owns the allocation reference. */
-	ch34x_dev->master = devm_spi_alloc_host(dev,
+	spi->controller = devm_spi_alloc_host(dev,
 						sizeof(struct ch34x_device *));
 #else
-	ch34x_dev->master = spi_alloc_master(
+	spi->controller = spi_alloc_master(
 		dev, sizeof(struct ch34x_device *));
 #endif
-	if (!ch34x_dev->master) {
+	if (!spi->controller) {
 		dev_err(CH34X_USBDEV, "%s: SPI controller allocation failed\n",
 			__func__);
 		return -ENOMEM;
@@ -1576,46 +1654,47 @@ static int ch34x_spi_bind(struct device *dev, struct device *master, void *data)
 
 	/* Save the pointer to ch34x_dev in the SPI controller device data field */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	ch34x_spi_controller_to_dev(ch34x_dev->master) = ch34x_dev;
+	ch34x_spi_controller_to_dev(spi->controller) = ch34x_dev;
 #else
-	ch34x_spi_maser_to_dev(ch34x_dev->master) = ch34x_dev;
+	ch34x_spi_maser_to_dev(spi->controller) = ch34x_dev;
 #endif
 
 	/* Set SPI controller configuration */
-	ch34x_dev->master->bus_num = (param_bus_num >= 0) ? param_bus_num :
+	spi->controller->bus_num = (param_bus_num >= 0) ? param_bus_num :
 							    -1;
 	if (ch34x_dev->chiptype == CHIP_CH341)
-		ch34x_dev->master->num_chipselect =
+		spi->controller->num_chipselect =
 			CH341_SPI_MAX_NUM_DEVICES;
 	else
-		ch34x_dev->master->num_chipselect =
+		spi->controller->num_chipselect =
 			CH347_SPI_MAX_NUM_DEVICES;
-	ch34x_dev->master->mode_bits = SPI_MODE_3 | SPI_LSB_FIRST |
+	spi->controller->mode_bits = SPI_MODE_3 | SPI_LSB_FIRST |
 				       SPI_CS_HIGH;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	ch34x_dev->master->flags = SPI_CONTROLLER_MUST_RX |
+	spi->controller->flags = SPI_CONTROLLER_MUST_RX |
 				   SPI_CONTROLLER_MUST_TX;
 #else
-	ch34x_dev->master->flags = SPI_MASTER_MUST_RX | SPI_MASTER_MUST_TX;
+	spi->controller->flags = SPI_MASTER_MUST_RX | SPI_MASTER_MUST_TX;
 #endif
 
-	ch34x_dev->master->bits_per_word_mask = SPI_BPW_MASK(8);
+	spi->controller->bits_per_word_mask = SPI_BPW_MASK(8);
 
 	if (ch34x_dev->chiptype == CHIP_CH341) {
-		ch34x_dev->master->transfer_one_message =
+		spi->controller->transfer_one_message =
 			ch341_spi_transfer_one_message;
-		ch34x_dev->master->setup = ch341_spi_setup;
-		ch34x_dev->master->max_speed_hz = CH341_SPI_MAX_FREQ;
-		ch34x_dev->master->min_speed_hz = CH341_SPI_MIN_FREQ;
+		spi->controller->setup = ch341_spi_setup;
+		spi->controller->max_speed_hz = CH341_SPI_MAX_FREQ;
+		spi->controller->min_speed_hz = CH341_SPI_MIN_FREQ;
 	} else {
-		ch34x_dev->master->transfer_one_message =
+		spi->controller->transfer_one_message =
 			ch347_spi_transfer_one_message;
-		ch34x_dev->master->setup = ch347_spi_setup;
-		ch34x_dev->master->max_speed_hz = CH347_SPI_MAX_FREQ;
-		ch34x_dev->master->min_speed_hz = CH347_SPI_MIN_FREQ;
+		spi->controller->setup = ch347_spi_setup;
+		spi->controller->max_speed_hz = CH347_SPI_MAX_FREQ;
+		spi->controller->min_speed_hz = CH347_SPI_MIN_FREQ;
 	}
 
+	ch34x_dev->spi = spi;
 	return 0;
 }
 
@@ -1626,10 +1705,10 @@ static void ch34x_spi_unbind(struct device *dev, struct device *master,
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
 	/* Unregister already consumed the reference if registration succeeded. */
-	if (ch34x_dev->master)
-		spi_master_put(ch34x_dev->master);
+	if (ch34x_dev->spi->controller)
+		spi_master_put(ch34x_dev->spi->controller);
 #endif
-	ch34x_dev->master = NULL;
+	ch34x_dev->spi = NULL;
 }
 
 static const struct component_ops ch34x_spi_component_ops = {
@@ -1649,9 +1728,9 @@ int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 
 	/* Register SPI controller */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	result = spi_register_controller(ch34x_dev->master);
+	result = spi_register_controller(ch34x_dev->spi->controller);
 #else
-	result = spi_register_master(ch34x_dev->master);
+	result = spi_register_master(ch34x_dev->spi->controller);
 #endif
 	if (result) {
 		dev_err(CH34X_USBDEV, "%s: Could not register SPI controller\n",
@@ -1660,11 +1739,11 @@ int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 	}
 
 	dev_info(CH34X_USBDEV, "%s: SPI controller connected to SPI bus %d\n",
-		 __func__, ch34x_dev->master->bus_num);
+		 __func__, ch34x_dev->spi->controller->bus_num);
 
 	if (ch34x_dev->chiptype == CHIP_CH341) {
 		mutex_lock(&ch34x_dev->io_mutex);
-		ch34x_dev->gpio_io_data |= (1 << ch34x_dev->slave_num) - 1;
+		ch34x_dev->spi->gpio_io_data |= (1 << CH341_SPI_MAX_NUM_DEVICES) - 1;
 		ch341_spi_update_io_data(ch34x_dev);
 		mutex_unlock(&ch34x_dev->io_mutex);
 	}
@@ -1672,7 +1751,7 @@ int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 	/* Create SPI slaves */
 #ifdef SPI_AUTOPROBE
 	/************************** Create SPI device #1 **************************/
-	ch34x_spi_slaves[0].bus_num = ch34x_dev->master->bus_num;
+	ch34x_spi_slaves[0].bus_num = ch34x_dev->spi->controller->bus_num;
 	/*
 	 * The modalias parameter should match with the driver name of SPI device driver, such as:
 	 *
@@ -1702,7 +1781,7 @@ int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 	 * 
 	 * Example 1: Using GPIO1 of CH347F as the interrupt I/O
 	 * gpio_index = 1;
-	 * ch34x_spi_slaves[0].irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
+	 * ch34x_spi_slaves[0].irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
 	 * 
 	 * Example 2: Using the SoC's GPIO as the interrupt I/O
 	 * gpio_index = 505;
@@ -1711,14 +1790,12 @@ int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 	 * Note: If the SPI device driver does not require interrupt I/O, ignore the above instructions!
 	 */
 	gpio_index = 1;
-	if (gpio_index < ch34x_dev->gpio_num) {
-		irq = gpio_to_irq(ch34x_dev->gpio.base + gpio_index);
-		if (irq > 0)
-			ch34x_spi_slaves[0].irq = irq;
-	}
+	irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
+	if (irq > 0)
+		ch34x_spi_slaves[0].irq = irq;
 
 	/* Create and register a new SPI device */
-	slave = spi_new_device(ch34x_dev->master, &ch34x_spi_slaves[0]);
+	slave = spi_new_device(ch34x_dev->spi->controller, &ch34x_spi_slaves[0]);
 	if (slave) {
 		dev_info(CH34X_USBDEV, "%s: SPI device spi%d.%d created\n",
 			 __func__, ch34x_spi_slaves[0].bus_num,
@@ -1737,10 +1814,10 @@ int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 void ch34x_spi_unregister(struct ch34x_device *ch34x_dev)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	spi_unregister_controller(ch34x_dev->master);
+	spi_unregister_controller(ch34x_dev->spi->controller);
 #else
-	spi_unregister_master(ch34x_dev->master);
-	ch34x_dev->master = NULL;
+	spi_unregister_master(ch34x_dev->spi->controller);
+	ch34x_dev->spi->controller = NULL;
 #endif
 }
 

@@ -13,11 +13,51 @@
  */
 
 #include <linux/component.h>
+#include <linux/gpio/driver.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
+#include <linux/platform_device.h>
+#include <linux/workqueue.h>
 
 #include "ch34x.h"
 
 #define SYSFS_GPIO
 #undef SYSFS_GPIO
+
+#ifdef SYSFS_GPIO
+#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
+#endif
+
+#define CH347_GPIO_CNT 8
+#define USB20_CMD_GPIO_CMD 0xCC
+
+struct ch34x_pin_config {
+	u8 index;
+	bool input;
+};
+
+struct ch34x_gpio {
+	struct ch34x_device *parent;
+	struct gpio_chip chip;
+	struct ch34x_pin_config pins[CH347_GPIO_CNT];
+	struct irq_chip irq_chip;
+	int irq_base;
+	unsigned int irq_types[CH347_GPIO_CNT];
+	bool irq_enabled[CH347_GPIO_CNT];
+	unsigned int irq_index;
+	raw_spinlock_t irq_lock;
+	struct delayed_work irq_work;
+};
+
+static const struct ch34x_pin_config ch347f_pins[] = {
+	{ 0, true }, { 1, false }, { 2, false }, { 3, false },
+	{ 4, false }, { 5, true }, { 6, false }, { 7, false },
+};
+
+static const struct ch34x_pin_config ch347t_pins[] = {
+	{ 4, false }, { 6, true }, { 7, false },
+};
 
 static int param_gpio_base = -1;
 module_param_named(gpio_base_num, param_gpio_base, int, 0600);
@@ -78,29 +118,22 @@ static bool ch347_irq_control(struct ch34x_device *ch34x_dev, u8 gpioindex,
 
 static void ch34x_irq_enable_control(struct irq_data *data, bool enable)
 {
-	struct ch34x_device *ch34x_dev;
+	struct ch34x_gpio *gpio = irq_data_get_irq_chip_data(data);
 	int irq;
 	unsigned long flags;
 
-	if (!data)
+	if (!gpio)
 		return;
-	ch34x_dev = irq_data_get_irq_chip_data(data);
-	if (!ch34x_dev)
-		return;
-
-	/* Calculate local IRQ */
-	irq = data->irq - ch34x_dev->irq_base;
-	if (irq < 0 || irq >= ch34x_dev->irq_num)
+	irq = data->irq - gpio->irq_base;
+	if (irq < 0 || irq >= gpio->chip.ngpio)
 		return;
 
-	ch34x_dev->irq_index = irq;
+	raw_spin_lock_irqsave(&gpio->irq_lock, flags);
+	gpio->irq_index = irq;
+	gpio->irq_enabled[irq] = enable;
+	raw_spin_unlock_irqrestore(&gpio->irq_lock, flags);
 
-	/* Enable local IRQ */
-	raw_spin_lock_irqsave(&ch34x_dev->irq_lock, flags);
-	ch34x_dev->irq_enabled[irq] = enable;
-	raw_spin_unlock_irqrestore(&ch34x_dev->irq_lock, flags);
-
-	schedule_delayed_work(&ch34x_dev->work, msecs_to_jiffies(5));
+	schedule_delayed_work(&gpio->irq_work, msecs_to_jiffies(5));
 }
 
 static void ch34x_irq_enable(struct irq_data *data)
@@ -115,23 +148,21 @@ static void ch34x_irq_disable(struct irq_data *data)
 
 static int ch34x_irq_set_type(struct irq_data *data, unsigned int type)
 {
-	struct ch34x_device *ch34x_dev;
+	struct ch34x_gpio *gpio = irq_data_get_irq_chip_data(data);
+	unsigned long flags;
 	int irq;
 
-	if (!data)
-		return -EINVAL;
-	ch34x_dev = irq_data_get_irq_chip_data(data);
-	if (!ch34x_dev)
+	if (!gpio)
 		return -EINVAL;
 
-	/* Calculate local IRQ */
-	irq = data->irq - ch34x_dev->irq_base;
-	if (irq < 0 || irq >= ch34x_dev->irq_num)
+	irq = data->irq - gpio->irq_base;
+	if (irq < 0 || irq >= gpio->chip.ngpio)
 		return -EINVAL;
 
-	ch34x_dev->irq_types[irq] = type;
-
-	schedule_delayed_work(&ch34x_dev->work, msecs_to_jiffies(5));
+	raw_spin_lock_irqsave(&gpio->irq_lock, flags);
+	gpio->irq_types[irq] = type;
+	raw_spin_unlock_irqrestore(&gpio->irq_lock, flags);
+	schedule_delayed_work(&gpio->irq_work, msecs_to_jiffies(5));
 
 	return 0;
 }
@@ -162,73 +193,73 @@ static int ch34x_handle_simple_irq_compat(unsigned int virq)
 	return 0;
 }
 
-int ch34x_irq_check(struct ch34x_device *ch34x_dev, u8 irq)
+void ch34x_gpio_handle_interrupt(struct ch34x_device *ch34x_dev, const u8 *buf,
+				 int len)
 {
+	struct ch34x_gpio *gpio = ch34x_dev->gpio;
 	unsigned long flags;
-	bool enabled;
+	unsigned int i;
 
-	if (!ch34x_dev || irq >= ch34x_dev->irq_num)
-		return -EINVAL;
+	if (!gpio || gpio->irq_base < 0)
+		return;
 
-	raw_spin_lock_irqsave(&ch34x_dev->irq_lock, flags);
-	enabled = ch34x_dev->irq_enabled[irq];
-	raw_spin_unlock_irqrestore(&ch34x_dev->irq_lock, flags);
+	for (i = 0; i < gpio->chip.ngpio; i++) {
+		int status = USB20_CMD_HEADER + gpio->pins[i].index;
+		bool enabled;
 
-	if (!enabled)
-		return 0;
+		if (status >= len || !(buf[status] & BIT(3)))
+			continue;
 
-	return ch34x_handle_simple_irq_compat(ch34x_dev->irq_base + irq);
+		raw_spin_lock_irqsave(&gpio->irq_lock, flags);
+		enabled = gpio->irq_enabled[i];
+		raw_spin_unlock_irqrestore(&gpio->irq_lock, flags);
+		if (enabled)
+			ch34x_handle_simple_irq_compat(gpio->irq_base + i);
+	}
 }
 
-static int ch34x_irq_probe(struct ch34x_device *ch34x_dev)
+static int ch34x_irq_probe(struct ch34x_gpio *gpio)
 {
-	int i;
+	unsigned int i;
 	int result;
 
-	if (!ch34x_dev)
-		return -EINVAL;
-	if (!ch34x_dev->irq_num)
-		return 0;
+	gpio->irq_chip.name = "ch34x";
+	gpio->irq_chip.irq_unmask = ch34x_irq_enable;
+	gpio->irq_chip.irq_mask = ch34x_irq_disable;
+	gpio->irq_chip.irq_disable = ch34x_irq_disable;
+	gpio->irq_chip.irq_set_type = ch34x_irq_set_type;
 
-	ch34x_dev->irq.name = "ch34x";
-	ch34x_dev->irq.irq_unmask = ch34x_irq_enable;
-	ch34x_dev->irq.irq_mask = ch34x_irq_disable;
-	ch34x_dev->irq.irq_disable = ch34x_irq_disable;
-	ch34x_dev->irq.irq_set_type = ch34x_irq_set_type;
-
-	result = irq_alloc_descs(-1, 0, ch34x_dev->irq_num, 0);
+	result = irq_alloc_descs(-1, 0, gpio->chip.ngpio, 0);
 	if (result < 0) {
-		dev_err(CH34X_USBDEV,
-			"%s: Failed to allocate IRQ descriptors\n", __func__);
+		dev_err(gpio->chip.parent, "Failed to allocate IRQ descriptors: %d\n",
+			result);
 		return result;
 	}
 
-	ch34x_dev->irq_base = result;
-	ch34x_dev->irq_index = 0;
-	raw_spin_lock_init(&ch34x_dev->irq_lock);
-	INIT_DELAYED_WORK(&ch34x_dev->work, irq_set_work);
+	gpio->irq_base = result;
+	raw_spin_lock_init(&gpio->irq_lock);
+	INIT_DELAYED_WORK(&gpio->irq_work, irq_set_work);
 
-	for (i = 0; i < ch34x_dev->irq_num; i++) {
-		ch34x_dev->irq_enabled[i] = false;
-		ch34x_dev->irq_types[i] = IRQ_TYPE_NONE;
+	for (i = 0; i < gpio->chip.ngpio; i++) {
+		gpio->irq_types[i] = IRQ_TYPE_NONE;
 
-		irq_set_chip(ch34x_dev->irq_base + i, &ch34x_dev->irq);
-		irq_set_chip_data(ch34x_dev->irq_base + i, ch34x_dev);
-		irq_clear_status_flags(ch34x_dev->irq_base + i,
+		irq_set_chip(gpio->irq_base + i, &gpio->irq_chip);
+		irq_set_chip_data(gpio->irq_base + i, gpio);
+		irq_clear_status_flags(gpio->irq_base + i,
 				       IRQ_NOREQUEST | IRQ_NOPROBE);
 	}
 
 	return 0;
 }
 
-static void ch34x_irq_remove(struct ch34x_device *ch34x_dev)
+static void ch34x_irq_remove(struct ch34x_gpio *gpio)
 {
-	if (!ch34x_dev->irq_num)
+	if (gpio->irq_base < 0)
 		return;
 
-	cancel_delayed_work_sync(&ch34x_dev->work);
-	irq_free_descs(ch34x_dev->irq_base, ch34x_dev->irq_num);
-	ch34x_dev->irq_base = -1;
+	cancel_delayed_work_sync(&gpio->irq_work);
+	irq_free_descs(gpio->irq_base, gpio->chip.ngpio);
+	gpio->irq_base = -1;
 }
 
 static int ch347gpio_control(struct ch34x_device *ch34x_dev, u8 *cfg_data,
@@ -247,12 +278,12 @@ static int ch347gpio_control(struct ch34x_device *ch34x_dev, u8 *cfg_data,
 	memcpy(&io[i], cfg_data, CH347_GPIO_CNT);
 	len = i + CH347_GPIO_CNT;
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, len, 0) != len) {
+	if (ch34x_usb_transfer(ch34x_dev, len, 0) != len) {
 		ret = -EPROTO;
 		goto exit;
 	}
 
-	if (ch34x_usb_transfer(ch34x_dev, CH_ALL, 0, len) != len) {
+	if (ch34x_usb_transfer(ch34x_dev, 0, len) != len) {
 		ret = -EPROTO;
 		goto exit;
 	}
@@ -322,12 +353,12 @@ static int ch347gpio_set(struct ch34x_device *ch34x_dev, u8 ienable,
 static int ch34x_mphsi_gpio_get_direction(struct gpio_chip *chip,
 					  unsigned offset)
 {
-	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
+	struct ch34x_gpio *gpio = gpiochip_get_data(chip);
 
-	if (!ch34x_dev || offset >= ch34x_dev->gpio_num)
+	if (!gpio || offset >= chip->ngpio)
 		return -EINVAL;
 
-	return ch34x_dev->gpio_pins[offset]->mode == GPIO_MODE_IN;
+	return gpio->pins[offset].input;
 }
 #endif
 
@@ -335,16 +366,15 @@ static int ch34x_mphsi_gpio_set_direction(struct gpio_chip *chip,
 					  unsigned offset, bool input,
 					  int value)
 {
-	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
+	struct ch34x_gpio *gpio = gpiochip_get_data(chip);
 	u8 ienable = 0x00, idirout = 0x00, idataout = 0x00;
 	u8 gpioindex;
 
-	if (!ch34x_dev || offset >= ch34x_dev->gpio_num)
+	if (!gpio || offset >= chip->ngpio)
 		return -EINVAL;
 
-	gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
-	ch34x_dev->gpio_pins[offset]->mode = input ? GPIO_MODE_IN :
-						     GPIO_MODE_OUT;
+	gpioindex = gpio->pins[offset].index;
+	gpio->pins[offset].input = input;
 
 	ienable = 1 << gpioindex;
 	if (!input) {
@@ -353,7 +383,7 @@ static int ch34x_mphsi_gpio_set_direction(struct gpio_chip *chip,
 			idataout = 1 << gpioindex;
 	}
 
-	return ch347gpio_set(ch34x_dev, ienable, idirout, idataout);
+	return ch347gpio_set(gpio->parent, ienable, idirout, idataout);
 }
 
 static int ch34x_mphsi_gpio_direction_input(struct gpio_chip *chip,
@@ -371,7 +401,7 @@ static int ch34x_mphsi_gpio_direction_output(struct gpio_chip *chip,
 
 static int ch34x_mphsi_gpio_get(struct gpio_chip *chip, unsigned offset)
 {
-	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
+	struct ch34x_gpio *gpio = gpiochip_get_data(chip);
 	int value;
 	u8 cfg_data[CH347_GPIO_CNT] = { 0 };
 	u8 idir;
@@ -379,11 +409,11 @@ static int ch34x_mphsi_gpio_get(struct gpio_chip *chip, unsigned offset)
 	u8 gpioindex;
 	int retval;
 
-	if (!ch34x_dev || offset >= ch34x_dev->gpio_num)
+	if (!gpio || offset >= chip->ngpio)
 		return -EINVAL;
 
-	gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
-	retval = ch347gpio_get(ch34x_dev, cfg_data, &idir, &idata);
+	gpioindex = gpio->pins[offset].index;
+	retval = ch347gpio_get(gpio->parent, cfg_data, &idir, &idata);
 	if (retval)
 		return retval;
 
@@ -400,11 +430,11 @@ static void ch34x_mphsi_gpio_set(struct gpio_chip *chip, unsigned offset,
 				 int value)
 #endif
 {
-	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
+	struct ch34x_gpio *gpio = gpiochip_get_data(chip);
 	u8 ienable = 0x00, idirout = 0x00, idataout = 0x00;
 	u8 gpioindex;
 
-	if (!ch34x_dev || offset >= ch34x_dev->gpio_num) {
+	if (!gpio || offset >= chip->ngpio) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 		return -EINVAL;
 #else
@@ -412,45 +442,54 @@ static void ch34x_mphsi_gpio_set(struct gpio_chip *chip, unsigned offset,
 #endif
 	}
 
-	gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
+	gpioindex = gpio->pins[offset].index;
 	ienable = 1 << gpioindex;
 	idirout = 1 << gpioindex;
 	if (value)
 		idataout = 1 << gpioindex;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-	return ch347gpio_set(ch34x_dev, ienable, idirout, idataout);
+	return ch347gpio_set(gpio->parent, ienable, idirout, idataout);
 #else
-	ch347gpio_set(ch34x_dev, ienable, idirout, idataout);
+	ch347gpio_set(gpio->parent, ienable, idirout, idataout);
 #endif
 }
 
-static int ch34x_gpio_to_irq(struct gpio_chip *chip, unsigned offset)
+static int ch34x_gpio_lookup_irq(struct ch34x_gpio *gpio, unsigned int offset)
 {
-	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
-	int irq;
-
-	if (!ch34x_dev || offset >= ch34x_dev->gpio_num)
+	if (!gpio || gpio->irq_base < 0)
+		return -ENXIO;
+	if (offset >= gpio->chip.ngpio)
 		return -EINVAL;
 
-	irq = ch34x_dev->gpio_irq_map[offset];
-	if (irq < 0 || irq >= ch34x_dev->irq_num)
-		return -ENXIO;
-	irq += ch34x_dev->irq_base;
+	return gpio->irq_base + offset;
+}
 
-	return irq;
+static int ch34x_gpio_to_irq(struct gpio_chip *chip, unsigned int offset)
+{
+	return ch34x_gpio_lookup_irq(gpiochip_get_data(chip), offset);
+}
+
+int ch34x_gpio_irq(struct ch34x_device *ch34x_dev, unsigned int offset)
+{
+	return ch34x_gpio_lookup_irq(ch34x_dev ? ch34x_dev->gpio : NULL, offset);
 }
 
 static void irq_set_work(struct work_struct *work)
 {
-	struct ch34x_device *ch34x_dev = container_of(
-		to_delayed_work(work), struct ch34x_device, work);
+	struct ch34x_gpio *gpio = container_of(to_delayed_work(work),
+					     struct ch34x_gpio, irq_work);
+	unsigned long flags;
+	unsigned int irq, type;
+	bool enabled;
 
-	int irq = ch34x_dev->irq_index;
-	int gpioindex = ch34x_dev->gpio_pins[irq]->gpioindex;
+	raw_spin_lock_irqsave(&gpio->irq_lock, flags);
+	irq = gpio->irq_index;
+	type = gpio->irq_types[irq];
+	enabled = gpio->irq_enabled[irq];
+	raw_spin_unlock_irqrestore(&gpio->irq_lock, flags);
 
-	ch347_irq_control(ch34x_dev, gpioindex, ch34x_dev->irq_enabled[irq],
-			  ch34x_dev->irq_types[irq]);
+	ch347_irq_control(gpio->parent, gpio->pins[irq].index, enabled, type);
 }
 
 #ifdef SYSFS_GPIO
@@ -466,42 +505,70 @@ static void ch34x_gpio_unexport(struct gpio_chip *gpio, unsigned int count)
 
 void ch34x_gpio_unregister(struct ch34x_device *ch34x_dev)
 {
-	struct gpio_chip *gpio = &ch34x_dev->gpio;
+	struct gpio_chip *chip = &ch34x_dev->gpio->chip;
 
 #ifdef SYSFS_GPIO
-	ch34x_gpio_unexport(gpio, ch34x_dev->gpio_num);
+	ch34x_gpio_unexport(chip, chip->ngpio);
 #endif
-	gpiochip_remove(gpio);
+	gpiochip_remove(chip);
 }
 
 static int ch34x_gpio_bind(struct device *dev, struct device *master, void *data)
 {
 	struct ch34x_device *ch34x_dev = data;
-	struct gpio_chip *gpio = &ch34x_dev->gpio;
+	const struct ch34x_pin_config *pins;
+	struct ch34x_gpio *gpio;
+	unsigned int num_pins;
+	struct gpio_chip *chip;
+	bool has_irqs;
 	int result;
 
-	result = ch34x_irq_probe(ch34x_dev);
-	if (result)
-		return result;
+	switch (ch34x_dev->chiptype) {
+	case CHIP_CH347F:
+		pins = ch347f_pins;
+		num_pins = ARRAY_SIZE(ch347f_pins);
+		has_irqs = true;
+		break;
+	case CHIP_CH347T:
+		pins = ch347t_pins;
+		num_pins = ARRAY_SIZE(ch347t_pins);
+		has_irqs = ch34x_dev->firmver >= 0x0341;
+		break;
+	default:
+		return -ENODEV;
+	}
 
-	gpio->label = "ch34x-mphsi-gpio";
-	gpio->parent = dev;
-	gpio->owner = THIS_MODULE;
-	gpio->request = NULL;
-	gpio->free = NULL;
-	gpio->base = (param_gpio_base >= 0) ? param_gpio_base : -1;
-	gpio->ngpio = ch34x_dev->gpio_num;
-	gpio->can_sleep = 1;
-	gpio->names = (void *)ch34x_dev->gpio_names;
+	gpio = devm_kzalloc(dev, sizeof(*gpio), GFP_KERNEL);
+	if (!gpio)
+		return -ENOMEM;
+
+	gpio->parent = ch34x_dev;
+	gpio->irq_base = -1;
+	memcpy(gpio->pins, pins, num_pins * sizeof(*pins));
+
+	chip = &gpio->chip;
+	chip->label = "ch34x-mphsi-gpio";
+	chip->parent = dev;
+	chip->owner = THIS_MODULE;
+	chip->base = (param_gpio_base >= 0) ? param_gpio_base : -1;
+	chip->ngpio = num_pins;
+	chip->can_sleep = 1;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
-	gpio->get_direction = ch34x_mphsi_gpio_get_direction;
+	chip->get_direction = ch34x_mphsi_gpio_get_direction;
 #endif
-	gpio->direction_input = ch34x_mphsi_gpio_direction_input;
-	gpio->direction_output = ch34x_mphsi_gpio_direction_output;
-	gpio->get = ch34x_mphsi_gpio_get;
-	gpio->set = ch34x_mphsi_gpio_set;
-	gpio->to_irq = ch34x_gpio_to_irq;
+	chip->direction_input = ch34x_mphsi_gpio_direction_input;
+	chip->direction_output = ch34x_mphsi_gpio_direction_output;
+	chip->get = ch34x_mphsi_gpio_get;
+	chip->set = ch34x_mphsi_gpio_set;
+	chip->to_irq = ch34x_gpio_to_irq;
 
+	if (has_irqs) {
+		result = ch34x_irq_probe(gpio);
+		if (result)
+			return result;
+	}
+
+	ch34x_dev->gpio = gpio;
 	return 0;
 }
 
@@ -510,18 +577,20 @@ static void ch34x_gpio_unbind(struct device *dev, struct device *master,
 {
 	struct ch34x_device *ch34x_dev = data;
 
-	ch34x_irq_remove(ch34x_dev);
+	ch34x_irq_remove(ch34x_dev->gpio);
+	ch34x_dev->gpio = NULL;
 }
 
 int ch34x_gpio_register(struct ch34x_device *ch34x_dev)
 {
-	struct gpio_chip *gpio = &ch34x_dev->gpio;
+	struct ch34x_gpio *gpio = ch34x_dev->gpio;
+	struct gpio_chip *chip = &gpio->chip;
 	int result;
 #ifdef SYSFS_GPIO
 	int i;
 #endif
 
-	result = gpiochip_add_data(gpio, ch34x_dev);
+	result = gpiochip_add_data(chip, gpio);
 	if (result) {
 		dev_err(CH34X_USBDEV, "%s: Failed to register GPIOs: %d\n",
 			__func__, result);
@@ -529,23 +598,23 @@ int ch34x_gpio_register(struct ch34x_device *ch34x_dev)
 	}
 
 	dev_info(CH34X_USBDEV, "%s: Registered GPIOs from %d to %d\n",
-		 __func__, gpio->base, gpio->base + gpio->ngpio - 1);
+		 __func__, chip->base, chip->base + chip->ngpio - 1);
 
 #ifdef SYSFS_GPIO
-	for (i = 0; i < ch34x_dev->gpio_num; i++) {
-		result = gpio_request(gpio->base + i,
+	for (i = 0; i < chip->ngpio; i++) {
+		result = gpio_request(chip->base + i,
 				      "CH34X GPIO expander");
 		if (result) {
 			dev_err(CH34X_USBDEV, "%s: Failed to allocate pin %d\n",
-				__func__, gpio->base + i);
+				__func__, chip->base + i);
 			goto unexport_pins;
 		}
-		result = gpiod_export(gpio_to_desc(gpio->base + i), true);
+		result = gpiod_export(gpio_to_desc(chip->base + i), true);
 		if (result) {
 			dev_err(CH34X_USBDEV,
 				"%s: Failed to export GPIO pin %d\n", __func__,
-				gpio->base + i);
-			gpio_free(gpio->base + i);
+				chip->base + i);
+			gpio_free(chip->base + i);
 			goto unexport_pins;
 		}
 	}
@@ -555,8 +624,8 @@ int ch34x_gpio_register(struct ch34x_device *ch34x_dev)
 
 #ifdef SYSFS_GPIO
 unexport_pins:
-	ch34x_gpio_unexport(gpio, i);
-	gpiochip_remove(gpio);
+	ch34x_gpio_unexport(chip, i);
+	gpiochip_remove(chip);
 	return result;
 #endif
 }
