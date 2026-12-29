@@ -465,20 +465,10 @@ static int ch34x_mphsi_i2c_setstretch(struct ch34x_device *ch34x_dev,
 	return retval;
 }
 
-static int ch34x_i2c_platform_probe(struct platform_device *pdev)
+static int ch34x_i2c_bind(struct device *dev, struct device *parent, void *data)
 {
-	struct device *dev = &pdev->dev;
-	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
+	struct ch34x_device *ch34x_dev = data;
 	int retval;
-#ifdef I2C_AUTOPROBE
-	struct i2c_board_info ch34x_i2c_slaves[3] = { 0 };
-	struct i2c_client *client;
-	int gpio_index;
-	int irq;
-#endif
-
-	if (!ch34x_dev)
-		return -ENODEV;
 
 	if (ch34x_dev->chiptype == CHIP_CH347F &&
 	    !ch347_func_switch(ch34x_dev, 3)) {
@@ -512,6 +502,20 @@ static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 		 "ch34x-mphsi-i2c at bus %03d device %03d",
 		 ch34x_dev->usb_dev->bus->busnum,
 		 ch34x_dev->usb_dev->devnum);
+
+	return 0;
+}
+
+int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
+{
+	struct device *dev = ch34x_dev->adapter.dev.parent;
+	int retval;
+#ifdef I2C_AUTOPROBE
+	struct i2c_board_info ch34x_i2c_slaves[3] = { 0 };
+	struct i2c_client *client;
+	int gpio_index;
+	int irq;
+#endif
 
 	/* Attach to I2C layer */
 	retval = i2c_add_adapter(&ch34x_dev->adapter);
@@ -574,7 +578,8 @@ static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 	if (IS_ERR_OR_NULL(client)) {
 		dev_err(dev, "Add new I2C client failed\n");
 		retval = client ? PTR_ERR(client) : -ENODEV;
-		goto remove_adapter;
+		i2c_del_adapter(&ch34x_dev->adapter);
+		return retval;
 	}
 
 	/**
@@ -583,18 +588,21 @@ static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 	*/
 #endif
 
-	platform_set_drvdata(pdev, ch34x_dev);
-	retval = component_add(dev, &ch34x_function_ops);
-	if (retval) {
-		platform_set_drvdata(pdev, NULL);
-		goto remove_adapter;
-	}
-
 	return 0;
+}
 
-remove_adapter:
+void ch34x_i2c_unregister(struct ch34x_device *ch34x_dev)
+{
 	i2c_del_adapter(&ch34x_dev->adapter);
-	return retval;
+}
+
+static const struct component_ops ch34x_i2c_component_ops = {
+	.bind = ch34x_i2c_bind,
+};
+
+static int ch34x_i2c_platform_probe(struct platform_device *pdev)
+{
+	return component_add(&pdev->dev, &ch34x_i2c_component_ops);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -603,11 +611,7 @@ static void ch34x_i2c_platform_remove(struct platform_device *pdev)
 static int ch34x_i2c_platform_remove(struct platform_device *pdev)
 #endif
 {
-	struct ch34x_device *ch34x_dev = platform_get_drvdata(pdev);
-
-	component_del(&pdev->dev, &ch34x_function_ops);
-	i2c_del_adapter(&ch34x_dev->adapter);
-	platform_set_drvdata(pdev, NULL);
+	component_del(&pdev->dev, &ch34x_i2c_component_ops);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
 	return 0;
 #endif

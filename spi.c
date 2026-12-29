@@ -1556,35 +1556,14 @@ exit:
 	return ret;
 }
 
-static void ch34x_spi_unregister(struct ch34x_device *ch34x_dev)
+static int ch34x_spi_bind(struct device *dev, struct device *master, void *data)
 {
+	struct ch34x_device *ch34x_dev = data;
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	spi_unregister_controller(ch34x_dev->master);
-#else
-	spi_unregister_master(ch34x_dev->master);
-#endif
-	ch34x_dev->master = NULL;
-}
-
-static int ch34x_spi_platform_probe(struct platform_device *pdev)
-{
-	struct device *dev = &pdev->dev;
-	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
-	int result;
-#ifdef SPI_AUTOPROBE
-	struct spi_board_info ch34x_spi_slaves[4] = { 0 };
-	struct spi_device *slave;
-	int gpio_index;
-	int irq;
-#endif
-
-	if (!ch34x_dev)
-		return -ENODEV;
-
-	/* Allocate a new SPI controller with a pointer to ch34x_device as device data */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	ch34x_dev->master = spi_alloc_host(dev,
-					   sizeof(struct ch34x_device *));
+	/* The component's devres group owns the allocation reference. */
+	ch34x_dev->master = devm_spi_alloc_host(dev,
+						sizeof(struct ch34x_device *));
 #else
 	ch34x_dev->master = spi_alloc_master(
 		dev, sizeof(struct ch34x_device *));
@@ -1637,24 +1616,48 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 		ch34x_dev->master->min_speed_hz = CH347_SPI_MIN_FREQ;
 	}
 
+	return 0;
+}
+
+static void ch34x_spi_unbind(struct device *dev, struct device *master,
+			    void *data)
+{
+	struct ch34x_device *ch34x_dev = data;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+	/* Unregister already consumed the reference if registration succeeded. */
+	if (ch34x_dev->master)
+		spi_master_put(ch34x_dev->master);
+#endif
+	ch34x_dev->master = NULL;
+}
+
+static const struct component_ops ch34x_spi_component_ops = {
+	.bind = ch34x_spi_bind,
+	.unbind = ch34x_spi_unbind,
+};
+
+int ch34x_spi_register(struct ch34x_device *ch34x_dev)
+{
+	int result;
+#ifdef SPI_AUTOPROBE
+	struct spi_board_info ch34x_spi_slaves[4] = { 0 };
+	struct spi_device *slave;
+	int gpio_index;
+	int irq;
+#endif
+
 	/* Register SPI controller */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	if ((result = spi_register_controller(ch34x_dev->master))) {
-		dev_err(CH34X_USBDEV, "%s: Could not register SPI controller\n",
-			__func__);
-		spi_controller_put(ch34x_dev->master);
-		ch34x_dev->master = NULL;
-		return result;
-	}
+	result = spi_register_controller(ch34x_dev->master);
 #else
-	if ((result = spi_register_master(ch34x_dev->master))) {
+	result = spi_register_master(ch34x_dev->master);
+#endif
+	if (result) {
 		dev_err(CH34X_USBDEV, "%s: Could not register SPI controller\n",
 			__func__);
-		spi_master_put(ch34x_dev->master);
-		ch34x_dev->master = NULL;
 		return result;
 	}
-#endif
 
 	dev_info(CH34X_USBDEV, "%s: SPI controller connected to SPI bus %d\n",
 		 __func__, ch34x_dev->master->bus_num);
@@ -1728,15 +1731,22 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 
 #endif
 
-	platform_set_drvdata(pdev, ch34x_dev);
-	result = component_add(dev, &ch34x_function_ops);
-	if (result) {
-		platform_set_drvdata(pdev, NULL);
-		ch34x_spi_unregister(ch34x_dev);
-		return result;
-	}
-
 	return 0;
+}
+
+void ch34x_spi_unregister(struct ch34x_device *ch34x_dev)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+	spi_unregister_controller(ch34x_dev->master);
+#else
+	spi_unregister_master(ch34x_dev->master);
+	ch34x_dev->master = NULL;
+#endif
+}
+
+static int ch34x_spi_platform_probe(struct platform_device *pdev)
+{
+	return component_add(&pdev->dev, &ch34x_spi_component_ops);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -1745,11 +1755,7 @@ static void ch34x_spi_platform_remove(struct platform_device *pdev)
 static int ch34x_spi_platform_remove(struct platform_device *pdev)
 #endif
 {
-	struct ch34x_device *ch34x_dev = platform_get_drvdata(pdev);
-
-	component_del(&pdev->dev, &ch34x_function_ops);
-	ch34x_spi_unregister(ch34x_dev);
-	platform_set_drvdata(pdev, NULL);
+	component_del(&pdev->dev, &ch34x_spi_component_ops);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
 	return 0;
 #endif

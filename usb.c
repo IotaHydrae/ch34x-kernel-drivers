@@ -369,7 +369,7 @@ exit:
 /* The write lock serializes submission with suspend, reset and unbind. */
 static int ch34x_submit_interrupt_locked(struct ch34x_device *ch34x_dev)
 {
-	if (!ch34x_dev->intr_urb || !ch34x_dev->components_bound ||
+	if (!ch34x_dev->intr_urb || !ch34x_dev->intr_enabled ||
 	    ch34x_dev->disconnecting || ch34x_dev->susp_count ||
 	    ch34x_dev->resetting)
 		return 0;
@@ -489,34 +489,14 @@ static void ch34x_stop_transport(struct ch34x_device *ch34x_dev)
 	ch34x_draw_down(ch34x_dev);
 }
 
-static int ch34x_bind_function(struct device *dev, struct device *master,
-			       void *data)
-{
-	return dev_get_drvdata(dev) == data ? 0 : -ENODEV;
-}
-
-/* Controller registration can call other component drivers via peripherals. */
-const struct component_ops ch34x_function_ops = {
-	.bind = ch34x_bind_function,
-};
-
 static int ch34x_bind_components(struct device *dev)
 {
 	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev);
 	int ret;
 
 	ret = component_bind_all(dev, ch34x_dev);
-	if (ret)
-		return ret;
-
-	spin_lock_irq(&ch34x_dev->write_lock);
-	ch34x_dev->components_bound = true;
-	ret = ch34x_submit_interrupt_locked(ch34x_dev);
-	if (ret)
-		ch34x_dev->components_bound = false;
-	spin_unlock_irq(&ch34x_dev->write_lock);
-	if (ret)
-		component_unbind_all(dev, ch34x_dev);
+	if (!ret)
+		WRITE_ONCE(ch34x_dev->components_bound, true);
 
 	return ret;
 }
@@ -526,11 +506,12 @@ static void ch34x_unbind_components(struct device *dev)
 	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev);
 
 	spin_lock_irq(&ch34x_dev->write_lock);
-	ch34x_dev->components_bound = false;
+	ch34x_dev->intr_enabled = false;
 	spin_unlock_irq(&ch34x_dev->write_lock);
 	/* The completion handler can dispatch through the GPIO IRQ chip. */
 	usb_kill_urb(ch34x_dev->intr_urb);
 	component_unbind_all(dev, ch34x_dev);
+	WRITE_ONCE(ch34x_dev->components_bound, false);
 }
 
 static const struct component_master_ops ch34x_component_ops = {
@@ -558,6 +539,44 @@ static int ch34x_compare_component(struct device *dev, void *data)
 	       !strcmp(to_platform_device(dev)->name, match->name);
 }
 
+/* Register outside the component mutex: a peripheral probe can reenter it. */
+static int ch34x_register_controllers(struct ch34x_device *ch34x_dev)
+{
+	bool spi_registered = false;
+	int ret;
+
+	if (ch34x_dev->gpio_num) {
+		ret = ch34x_gpio_register(ch34x_dev);
+		if (ret)
+			return ret;
+	}
+
+	/* A peripheral probe may need GPIO interrupts to complete. */
+	spin_lock_irq(&ch34x_dev->write_lock);
+	ch34x_dev->intr_enabled = true;
+	ret = ch34x_submit_interrupt_locked(ch34x_dev);
+	spin_unlock_irq(&ch34x_dev->write_lock);
+	if (ret)
+		goto stop_transport;
+
+	ret = ch34x_spi_register(ch34x_dev);
+	if (ret)
+		goto stop_transport;
+	spi_registered = true;
+
+	ret = ch34x_i2c_register(ch34x_dev);
+	if (!ret)
+		return 0;
+
+stop_transport:
+	ch34x_stop_transport(ch34x_dev);
+	if (spi_registered)
+		ch34x_spi_unregister(ch34x_dev);
+	if (ch34x_dev->gpio_num)
+		ch34x_gpio_unregister(ch34x_dev);
+	return ret;
+}
+
 static int ch34x_add_function_devices(struct ch34x_device *ch34x_dev)
 {
 	struct device *parent = CH34X_USBDEV;
@@ -565,7 +584,6 @@ static int ch34x_add_function_devices(struct ch34x_device *ch34x_dev)
 	int num_cells = ARRAY_SIZE(ch34x_cells);
 	struct ch34x_component_match *criteria;
 	struct component_match *match = NULL;
-	bool bound;
 	int i, ret;
 
 	if (!ch34x_dev->gpio_num) {
@@ -589,24 +607,28 @@ static int ch34x_add_function_devices(struct ch34x_device *ch34x_dev)
 				    &criteria[i]);
 	}
 
-	if (IS_ERR(match))
+	if (IS_ERR(match)) {
 		ret = PTR_ERR(match);
-	else
-		ret = component_master_add_with_match(parent, &ch34x_component_ops,
-						      match);
-	if (!ret) {
-		spin_lock_irq(&ch34x_dev->write_lock);
-		bound = ch34x_dev->components_bound;
-		spin_unlock_irq(&ch34x_dev->write_lock);
-		if (!bound) {
-			component_master_del(parent, &ch34x_component_ops);
-			dev_err(parent, "CH34x function drivers did not bind\n");
-			ret = -ENODEV;
-		}
+		goto remove_devices;
 	}
+	ret = component_master_add_with_match(parent, &ch34x_component_ops,
+					      match);
 	if (ret)
-		mfd_remove_devices(parent);
+		goto remove_devices;
+	if (!READ_ONCE(ch34x_dev->components_bound)) {
+		dev_err(parent, "CH34x function drivers did not bind\n");
+		ret = -ENODEV;
+		goto del_master;
+	}
 
+	ret = ch34x_register_controllers(ch34x_dev);
+	if (!ret)
+		return 0;
+
+del_master:
+	component_master_del(parent, &ch34x_component_ops);
+remove_devices:
+	mfd_remove_devices(parent);
 	return ret;
 }
 
@@ -879,6 +901,10 @@ static void ch34x_usb_disconnect(struct usb_interface *intf)
 	struct ch34x_device *ch34x_dev = usb_get_intfdata(intf);
 
 	ch34x_stop_transport(ch34x_dev);
+	ch34x_i2c_unregister(ch34x_dev);
+	ch34x_spi_unregister(ch34x_dev);
+	if (ch34x_dev->gpio_num)
+		ch34x_gpio_unregister(ch34x_dev);
 	component_master_del(&intf->dev, &ch34x_component_ops);
 	mfd_remove_devices(&intf->dev);
 	ch34x_put_platform_drivers();

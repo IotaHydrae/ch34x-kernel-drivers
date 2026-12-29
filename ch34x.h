@@ -241,6 +241,7 @@ struct ch34x_device {
 	unsigned int susp_count; /* number of suspended interfaces */
 	bool disconnecting; /* device is being disconnected */
 	bool components_bound;
+	bool intr_enabled;
 	bool resetting;
 	spinlock_t write_lock;
 
@@ -298,7 +299,13 @@ struct ch34x_device {
 extern struct platform_driver ch34x_gpio_driver;
 extern struct platform_driver ch34x_spi_driver;
 extern struct platform_driver ch34x_i2c_driver;
-extern const struct component_ops ch34x_function_ops;
+
+int ch34x_gpio_register(struct ch34x_device *ch34x_dev);
+void ch34x_gpio_unregister(struct ch34x_device *ch34x_dev);
+int ch34x_spi_register(struct ch34x_device *ch34x_dev);
+void ch34x_spi_unregister(struct ch34x_device *ch34x_dev);
+int ch34x_i2c_register(struct ch34x_device *ch34x_dev);
+void ch34x_i2c_unregister(struct ch34x_device *ch34x_dev);
 
 int ch34x_usb_transfer(struct ch34x_device *ch34x_dev, u8 ch, int out_len,
 		       int in_len);

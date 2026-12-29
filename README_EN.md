@@ -4,7 +4,7 @@
 
 The CH347F adds SPI, I²C, and GPIO with interrupts to a Linux host. This module currently matches only USB ID `1a86:55de`, interface 04, on the CH347F.
 
-`usb.c` manages USB transfers and hotplug. The MFD framework creates `ch34x-gpio`, `ch34x-spi`, and `ch34x-i2c` platform devices under the same USB interface. Each platform driver registers its controller and reports readiness to the USB parent through the Linux component framework. On disconnect, the USB parent stops transfers and then removes the child devices.
+`usb.c` manages USB transfers and hotplug. MFD creates `ch34x-gpio`, `ch34x-spi`, and `ch34x-i2c` platform devices under the USB interface. The child drivers prepare their controllers during component bind. The USB parent registers the controllers outside the component lock. It registers GPIO and starts USB interrupt reception before registering SPI and I²C. On disconnect it stops transfers, unregisters the controllers, unbinds the components, and removes the child devices.
 
 The protocol code for CH341 and CH347T remains in the tree. These chips are unverified with the MFD changes and USB matching is disabled for them. Their pinouts and operating modes remain as historical hardware reference.
 
@@ -116,20 +116,20 @@ The example SPI device is disabled by default. To enable it, comment out `#undef
 
 #### 3.1.1 Adding an SPI Slave Device
 
-Set the device name, chip select, clock, and mode in `ch34x_spi_platform_probe()`. This example uses chip select 0, a 3 MHz clock, and GPIO1 on the CH347F as the interrupt. Omit the IRQ setup if the device does not use an interrupt. For a host GPIO, pass its GPIO number to `gpio_to_irq()`.
+Set the device name, chip select, clock, and mode in `ch34x_spi_register()`. This example uses chip select 0, a 3 MHz clock, and GPIO1 on the CH347F as the interrupt. Omit the IRQ setup if the device does not use an interrupt. For a host GPIO, pass its GPIO number to `gpio_to_irq()`.
 
 ```c
-static int ch34x_spi_platform_probe(struct platform_device *pdev)
+int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 {
-	struct device *dev = &pdev->dev;
-	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
+	struct spi_controller *controller = ch34x_dev->master;
+	struct device *dev = controller->dev.parent;
 	/* ... */
 #ifdef SPI_AUTOPROBE
 	struct spi_board_info ch34x_spi_slaves[4] = { 0 };
 	struct spi_device *slave;
 	int gpio_index = 1, irq;
 
-	ch34x_spi_slaves[0].bus_num = ch34x_dev->master->bus_num;
+	ch34x_spi_slaves[0].bus_num = controller->bus_num;
 	strcpy(ch34x_spi_slaves[0].modalias, "spidev");
 	ch34x_spi_slaves[0].chip_select = 0;
 	ch34x_spi_slaves[0].max_speed_hz = 3000000;
@@ -139,7 +139,7 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 		if (irq > 0)
 			ch34x_spi_slaves[0].irq = irq;
 	}
-	slave = spi_new_device(ch34x_dev->master, &ch34x_spi_slaves[0]);
+	slave = spi_new_device(controller, &ch34x_spi_slaves[0]);
 	if (slave)
 		dev_info(dev, "SPI device %s created\n", dev_name(&slave->dev));
 #endif
@@ -217,13 +217,15 @@ The example I²C device is disabled by default. To enable it, comment out `#unde
 //#undef I2C_AUTOPROBE
 ```
 
-If the target driver provides an `id_table`, use a matching device name in `ch34x_i2c_platform_probe()`. This example configures an `at24` at address `0x50` and uses GPIO2 on the CH347F when an interrupt is needed.
+If the target driver provides an `id_table`, use a matching device name in `ch34x_i2c_register()`. This example configures an `at24` at address `0x50` and uses GPIO2 on the CH347F when an interrupt is needed.
 
 ```c
-static int ch34x_i2c_platform_probe(struct platform_device *pdev)
+int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 {
-	struct device *dev = &pdev->dev;
-	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
+	struct i2c_adapter *adapter = &ch34x_dev->adapter;
+	struct device *dev = adapter->dev.parent;
+	int retval;
+
 	/* ... */
 #ifdef I2C_AUTOPROBE
 	struct i2c_board_info ch34x_i2c_slaves[3] = { 0 };
@@ -237,14 +239,16 @@ static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 		if (irq > 0)
 			ch34x_i2c_slaves[0].irq = irq;
 	}
-	client = i2c_new_client_device(&ch34x_dev->adapter,
+	client = i2c_new_client_device(adapter,
 				       &ch34x_i2c_slaves[0]);
 	if (IS_ERR_OR_NULL(client)) {
+		dev_err(dev, "Add new I2C client failed\n");
 		retval = client ? PTR_ERR(client) : -ENODEV;
-		goto remove_adapter;
+		i2c_del_adapter(adapter);
+		return retval;
 	}
 #endif
-	/* ... */
+	return 0;
 }
 ```
 

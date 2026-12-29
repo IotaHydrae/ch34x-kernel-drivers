@@ -4,7 +4,7 @@
 
 插入 CH347F 后，Linux 可通过它使用 SPI、I²C 和 GPIO，包括 GPIO 中断。模块目前只匹配 CH347F 的 USB 接口 04，设备 ID 为 `1a86:55de`。
 
-`usb.c` 管理 USB 传输和拔插。MFD 框架为同一个 USB 接口创建 `ch34x-gpio`、`ch34x-spi` 和 `ch34x-i2c` 三个 platform 子设备。各 platform 驱动注册自己的控制器，并通过 component 框架通知 USB 父驱动就绪。拔出时，USB 父驱动先停止传输，再移除子设备。
+`usb.c` 管理 USB 传输和拔插。MFD 为同一个 USB 接口创建 `ch34x-gpio`、`ch34x-spi` 和 `ch34x-i2c` 三个 platform 子设备。各子驱动通过 component 框架准备控制器。父驱动在 component 锁外注册控制器，先注册 GPIO 并启动 USB 中断接收，再注册 SPI 和 I²C。拔出时先停止传输，再注销控制器、解绑组件并移除子设备。
 
 CH341 和 CH347T 的协议代码仍保留，本次 MFD 重构未验证这些型号，USB 匹配已关闭。下文涉及其他型号的引脚和工作模式仅作历史硬件参考。
 
@@ -106,20 +106,20 @@ SPI 示例设备默认关闭。若要启用，在 `spi.c` 中注释掉 `#undef S
 
 #### 3.1.1 添加从机
 
-在 `ch34x_spi_platform_probe()` 中设置设备名称、片选、时钟和模式。下面以片选 0、3 MHz 和 CH347F 的 GPIO1 中断为例。设备不需要中断时可省略 IRQ 设置。使用主机 GPIO 时，将对应的 GPIO 编号传给 `gpio_to_irq()`。
+在 `ch34x_spi_register()` 中设置设备名称、片选、时钟和模式。下面以片选 0、3 MHz 和 CH347F 的 GPIO1 中断为例。设备不需要中断时可省略 IRQ 设置。使用主机 GPIO 时，将对应的 GPIO 编号传给 `gpio_to_irq()`。
 
 ```c
-static int ch34x_spi_platform_probe(struct platform_device *pdev)
+int ch34x_spi_register(struct ch34x_device *ch34x_dev)
 {
-	struct device *dev = &pdev->dev;
-	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
+	struct spi_controller *controller = ch34x_dev->master;
+	struct device *dev = controller->dev.parent;
 	/* ... */
 #ifdef SPI_AUTOPROBE
 	struct spi_board_info ch34x_spi_slaves[4] = { 0 };
 	struct spi_device *slave;
 	int gpio_index = 1, irq;
 
-	ch34x_spi_slaves[0].bus_num = ch34x_dev->master->bus_num;
+	ch34x_spi_slaves[0].bus_num = controller->bus_num;
 	strcpy(ch34x_spi_slaves[0].modalias, "spidev");
 	ch34x_spi_slaves[0].chip_select = 0;
 	ch34x_spi_slaves[0].max_speed_hz = 3000000;
@@ -129,7 +129,7 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 		if (irq > 0)
 			ch34x_spi_slaves[0].irq = irq;
 	}
-	slave = spi_new_device(ch34x_dev->master, &ch34x_spi_slaves[0]);
+	slave = spi_new_device(controller, &ch34x_spi_slaves[0]);
 	if (slave)
 		dev_info(dev, "SPI device %s created\n", dev_name(&slave->dev));
 #endif
@@ -226,13 +226,15 @@ I²C 示例设备默认关闭。若要启用，在 `i2c.c` 中注释掉 `#undef 
 //#undef I2C_AUTOPROBE
 ```
 
-若目标驱动提供 `id_table`，在 `ch34x_i2c_platform_probe()` 中使用其中的设备名称。下面以地址 `0x50` 的 `at24` 设备为例，可按需使用 CH347F 的 GPIO2 作为中断。
+若目标驱动提供 `id_table`，在 `ch34x_i2c_register()` 中使用其中的设备名称。下面以地址 `0x50` 的 `at24` 设备为例，可按需使用 CH347F 的 GPIO2 作为中断。
 
 ```c
-static int ch34x_i2c_platform_probe(struct platform_device *pdev)
+int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
 {
-	struct device *dev = &pdev->dev;
-	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
+	struct i2c_adapter *adapter = &ch34x_dev->adapter;
+	struct device *dev = adapter->dev.parent;
+	int retval;
+
 	/* ... */
 #ifdef I2C_AUTOPROBE
 	struct i2c_board_info ch34x_i2c_slaves[3] = { 0 };
@@ -246,18 +248,20 @@ static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 		if (irq > 0)
 			ch34x_i2c_slaves[0].irq = irq;
 	}
-	client = i2c_new_client_device(&ch34x_dev->adapter,
+	client = i2c_new_client_device(adapter,
 				       &ch34x_i2c_slaves[0]);
 	if (IS_ERR_OR_NULL(client)) {
+		dev_err(dev, "Add new I2C client failed\n");
 		retval = client ? PTR_ERR(client) : -ENODEV;
-		goto remove_adapter;
+		i2c_del_adapter(adapter);
+		return retval;
 	}
 #endif
-	/* ... */
+	return 0;
 }
 ```
 
-如I2C设备驱动程序，不包含 id_table 成员，则需要主动添加匹配参数，并调整 `ch34x_i2c_platform_probe()` 中的设备名称。
+如I2C设备驱动程序，不包含 id_table 成员，则需要主动添加匹配参数，并调整 `ch34x_i2c_register()` 中的设备名称。
 
 ```c
 static const struct i2c_device_id xxx_i2c_id[] = {

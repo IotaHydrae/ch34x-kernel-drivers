@@ -464,7 +464,7 @@ static void ch34x_gpio_unexport(struct gpio_chip *gpio, unsigned int count)
 }
 #endif
 
-static void ch34x_gpio_unregister(struct ch34x_device *ch34x_dev)
+void ch34x_gpio_unregister(struct ch34x_device *ch34x_dev)
 {
 	struct gpio_chip *gpio = &ch34x_dev->gpio;
 
@@ -472,22 +472,13 @@ static void ch34x_gpio_unregister(struct ch34x_device *ch34x_dev)
 	ch34x_gpio_unexport(gpio, ch34x_dev->gpio_num);
 #endif
 	gpiochip_remove(gpio);
-	ch34x_irq_remove(ch34x_dev);
 }
 
-static int ch34x_gpio_platform_probe(struct platform_device *pdev)
+static int ch34x_gpio_bind(struct device *dev, struct device *master, void *data)
 {
-	struct device *dev = &pdev->dev;
-	struct ch34x_device *ch34x_dev = dev_get_drvdata(dev->parent);
-	struct gpio_chip *gpio;
+	struct ch34x_device *ch34x_dev = data;
+	struct gpio_chip *gpio = &ch34x_dev->gpio;
 	int result;
-#ifdef SYSFS_GPIO
-	int i;
-#endif
-
-	if (!ch34x_dev)
-		return -ENODEV;
-	gpio = &ch34x_dev->gpio;
 
 	result = ch34x_irq_probe(ch34x_dev);
 	if (result)
@@ -511,11 +502,30 @@ static int ch34x_gpio_platform_probe(struct platform_device *pdev)
 	gpio->set = ch34x_mphsi_gpio_set;
 	gpio->to_irq = ch34x_gpio_to_irq;
 
+	return 0;
+}
+
+static void ch34x_gpio_unbind(struct device *dev, struct device *master,
+			     void *data)
+{
+	struct ch34x_device *ch34x_dev = data;
+
+	ch34x_irq_remove(ch34x_dev);
+}
+
+int ch34x_gpio_register(struct ch34x_device *ch34x_dev)
+{
+	struct gpio_chip *gpio = &ch34x_dev->gpio;
+	int result;
+#ifdef SYSFS_GPIO
+	int i;
+#endif
+
 	result = gpiochip_add_data(gpio, ch34x_dev);
 	if (result) {
 		dev_err(CH34X_USBDEV, "%s: Failed to register GPIOs: %d\n",
 			__func__, result);
-		goto remove_irq;
+		return result;
 	}
 
 	dev_info(CH34X_USBDEV, "%s: Registered GPIOs from %d to %d\n",
@@ -541,24 +551,24 @@ static int ch34x_gpio_platform_probe(struct platform_device *pdev)
 	}
 #endif
 
-	platform_set_drvdata(pdev, ch34x_dev);
-	result = component_add(dev, &ch34x_function_ops);
-	if (result) {
-		platform_set_drvdata(pdev, NULL);
-		ch34x_gpio_unregister(ch34x_dev);
-		return result;
-	}
-
 	return 0;
 
 #ifdef SYSFS_GPIO
 unexport_pins:
 	ch34x_gpio_unexport(gpio, i);
 	gpiochip_remove(gpio);
-#endif
-remove_irq:
-	ch34x_irq_remove(ch34x_dev);
 	return result;
+#endif
+}
+
+static const struct component_ops ch34x_gpio_component_ops = {
+	.bind = ch34x_gpio_bind,
+	.unbind = ch34x_gpio_unbind,
+};
+
+static int ch34x_gpio_platform_probe(struct platform_device *pdev)
+{
+	return component_add(&pdev->dev, &ch34x_gpio_component_ops);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -567,11 +577,7 @@ static void ch34x_gpio_platform_remove(struct platform_device *pdev)
 static int ch34x_gpio_platform_remove(struct platform_device *pdev)
 #endif
 {
-	struct ch34x_device *ch34x_dev = platform_get_drvdata(pdev);
-
-	component_del(&pdev->dev, &ch34x_function_ops);
-	ch34x_gpio_unregister(ch34x_dev);
-	platform_set_drvdata(pdev, NULL);
+	component_del(&pdev->dev, &ch34x_gpio_component_ops);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
 	return 0;
 #endif
