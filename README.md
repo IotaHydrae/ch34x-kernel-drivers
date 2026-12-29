@@ -91,7 +91,7 @@ CH347T 的部分 GPIO 与 SPI 和 I²C 复用。旧版驱动提供 GPIO4、GPIO6
 - 使用“sudo make install”将驱动开机自动工作
 - 使用“sudo make uninstall”卸载该驱动
 
-用 `lsusb` 确认 CH347F 枚举为 `1a86:55de`，再查看 `dmesg` 和 `/sys/bus/usb/drivers/mphsi-ch34x/` 确认接口已绑定。三个 MFD 子设备位于该 USB 接口下。可在 `/sys/class/spi_master/`、`/sys/bus/i2c/devices/` 和 `/sys/class/gpio/` 查看相应控制器。
+用 `lsusb` 确认 CH347F 枚举为 `1a86:55de`，再查看 `dmesg` 和 `/sys/bus/usb/drivers/ch34x-mfd/` 确认接口已绑定。三个 MFD 子设备位于该 USB 接口下。可在 `/sys/class/spi_master/`、`/sys/bus/i2c/devices/` 和 `/sys/class/gpio/` 查看相应控制器。
 
 # 3 接口应用
 
@@ -169,7 +169,7 @@ root@user:/dev# ls /dev/spidev*
 可用以下命令将该驱动下尚未绑定的 SPI 从设备绑定到 `spidev`。请在 root shell 中执行。
 
 ```sh
-for spi_device in /sys/bus/usb/drivers/mphsi-ch34x/*/ch34x-spi.*/spi_master/spi*/spi*.*; do
+for spi_device in /sys/bus/usb/drivers/ch34x-mfd/*/ch34x-spi.*/spi_master/spi*/spi*.*; do
     [ -e "$spi_device/driver_override" ] || continue
     [ -L "$spi_device/driver" ] && continue
     echo spidev > "$spi_device/driver_override"

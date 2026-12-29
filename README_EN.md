@@ -101,7 +101,7 @@ Building requires headers for the target kernel. The kernel must enable `CONFIG_
 
 **Hardware Verification:**
 
-Use `lsusb` to check that the CH347F enumerates as `1a86:55de`. Check `dmesg` and `/sys/bus/usb/drivers/mphsi-ch34x/` to confirm the driver bound to the interface. The three MFD devices appear below that interface. Check `/sys/class/spi_master/`, `/sys/bus/i2c/devices/`, and `/sys/class/gpio/` for the corresponding controllers.
+Use `lsusb` to check that the CH347F enumerates as `1a86:55de`. Check `dmesg` and `/sys/bus/usb/drivers/ch34x-mfd/` to confirm the driver bound to the interface. The three MFD devices appear below that interface. Check `/sys/class/spi_master/`, `/sys/bus/i2c/devices/`, and `/sys/class/gpio/` for the corresponding controllers.
 
 ## 3. Interface Applications
 
@@ -178,7 +178,7 @@ echo spi0.1 > /sys/bus/spi/drivers/spidev/bind
 To bind the unbound SPI devices on this driver to `spidev`, run the following in a root shell.
 
 ```sh
-for spi_device in /sys/bus/usb/drivers/mphsi-ch34x/*/ch34x-spi.*/spi_master/spi*/spi*.*; do
+for spi_device in /sys/bus/usb/drivers/ch34x-mfd/*/ch34x-spi.*/spi_master/spi*/spi*.*; do
     [ -e "$spi_device/driver_override" ] || continue
     [ -L "$spi_device/driver" ] && continue
     echo spidev > "$spi_device/driver_override"

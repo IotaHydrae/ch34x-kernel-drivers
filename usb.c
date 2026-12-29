@@ -740,7 +740,7 @@ static void ch34x_usb_disconnect(struct usb_interface *intf)
 }
 
 static struct usb_driver ch34x_usb_driver = {
-	.name = "mphsi-ch34x",
+	.name = "ch34x-mfd",
 	.id_table = ch34x_usb_ids,
 	.no_dynamic_id = 1,
 	.probe = ch34x_usb_probe,
