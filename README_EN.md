@@ -13,6 +13,8 @@ make
 sudo insmod ./ch34x-mfd.ko
 ```
 
+For clangd, run `make compile_commands.json` in the repository root. It uses the running kernel headers by default. Append `KERNELDIR=/path/to/kernel/build` to select another kernel build directory. The build tree must include the kernel script that generates the compilation database.
+
 Run `i2cdetect -l` to list I²C buses and `gpioinfo` to find `ch34x-mfd-gpio`. To test SPI from userspace, create an SPI device and bind it to [spidev](https://docs.kernel.org/spi/spidev.html#device-creation-driver-binding). Run `sudo rmmod ch34x_mfd` to unload the driver.
 
 ## Muse Lab board wiring

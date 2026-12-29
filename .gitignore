@@ -1,0 +1,16 @@
+# Kbuild artifacts
+/.*.cmd
+/.*.d
+/.thinlto-cache/
+/*.ko
+/*.mod
+/*.mod.c
+/*.o
+/Module.symvers
+/modules.nsdeps
+/modules.order
+
+# Local tooling
+/.cache/clangd/
+/.serena/
+/compile_commands.json

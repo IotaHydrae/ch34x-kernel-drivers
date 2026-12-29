@@ -13,6 +13,8 @@ make
 sudo insmod ./ch34x-mfd.ko
 ```
 
+用 clangd 时，在仓库根目录运行 `make compile_commands.json`。默认使用当前内核头文件，也可追加 `KERNELDIR=/path/to/kernel/build` 指定其他内核构建目录。该目标需要内核构建目录提供编译数据库生成脚本。
+
 用 `i2cdetect -l` 查看 I²C 总线，用 `gpioinfo` 找到 `ch34x-mfd-gpio`。SPI 用户态测试需先创建 SPI 外设并绑定 [spidev](https://docs.kernel.org/spi/spidev.html#device-creation-driver-binding)。卸载用 `sudo rmmod ch34x_mfd`。
 
 ## Muse Lab 开发板接线
