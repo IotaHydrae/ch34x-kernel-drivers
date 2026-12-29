@@ -26,7 +26,7 @@
 #pragma pack(1)
 
 /* SPI setting structure */
-typedef struct _spi_config {
+struct ch34x_spi_config {
 	u8 imode; /* 0-3: SPI Mode0/1/2/3 */
 	u8 iclock; /* SPI clock divider value, caculated by driver automatically */
 	u8 ibyteorder; /* 0: LSB, 1: MSB */
@@ -38,10 +38,10 @@ typedef struct _spi_config {
 	u16 iauto_de_cs; /* automatically undo the CS after operation completed */
 	u16 iactive_delay; /* delay time of read and write operation after setting CS, unit: us */
 	u32 ideactive_delay; /* delay time of read and write operation after canceling CS, unit: us */
-} mspi_cfgs, *mpspi_cfgs;
+};
 
 /* SPI Init structure definition */
-typedef struct _spi_init_typedef {
+struct ch34x_spi_init_config {
 	u16 spi_direction; /* Specifies the SPI unidirectional or bidirectional data mode.
                             This parameter can be a value of @ref SPI_data_direction */
 	u16 spi_mode; /* Specifies the SPI operating mode.
@@ -63,10 +63,10 @@ typedef struct _spi_init_typedef {
 	u16 spi_firstbit; /* Specifies whether data transfers start from MSB or LSB bit.
                             This parameter can be a value of @ref SPI_MSB_LSB_transmission */
 	u16 spi_crc_poly; /* Specifies the polynomial used for the CRC calculation. */
-} spi_init_typedef;
+};
 
-typedef struct _stream_usbcfg {
-	spi_init_typedef spi_initcfg;
+struct ch34x_spi_hw_config {
+	struct ch34x_spi_init_config spi_initcfg;
 	u16 spi_rw_interval; /* SPI read and write interval, unit: us */
 	u8 spi_outdef; /* SPI output data by default while read */
 	u8 misc_cfg; /* misc option
@@ -77,7 +77,7 @@ typedef struct _stream_usbcfg {
                             BIT3-0：reserved
                          */
 	u8 reserved[4]; /* reserved */
-} stream_hw_cfgs, *pstream_hw_cfgs;
+};
 
 #pragma pack()
 
@@ -87,7 +87,7 @@ struct ch34x_spi {
 #else
 	struct spi_master *controller;
 #endif
-	mspi_cfgs spicfg;
+	struct ch34x_spi_config spicfg;
 	bool last_cpol;
 	int cur_speed_hz;
 	int windex;
@@ -140,13 +140,14 @@ MODULE_PARM_DESC(
 
 
 static bool ch347spi_get_hwcfg(struct ch34x_device *ch34x_dev,
-			       stream_hw_cfgs *streamcfg);
+			       struct ch34x_spi_hw_config *streamcfg);
 static bool ch347spi_clockinit(struct ch34x_device *ch34x_dev, u8 index);
-static void hwcfg_cpu_to_le(stream_hw_cfgs *hwcfg);
-static void hwcfg_le_to_cpu(stream_hw_cfgs *hwcfg);
-static bool spicfg_to_hwcfg(mspi_cfgs *spicfg, stream_hw_cfgs *hwcfg);
+static void hwcfg_cpu_to_le(struct ch34x_spi_hw_config *hwcfg);
+static void hwcfg_le_to_cpu(struct ch34x_spi_hw_config *hwcfg);
+static bool spicfg_to_hwcfg(struct ch34x_spi_config *spicfg,
+			   struct ch34x_spi_hw_config *hwcfg);
 static bool ch347spi_init(struct ch34x_device *ch34x_dev,
-			  mspi_cfgs *spicfg);
+			  struct ch34x_spi_config *spicfg);
 #ifdef SPI_NORMAL_SPEED
 static bool ch347spi_change_cs(struct ch34x_device *ch34x_dev, u8 istatus);
 static bool ch347spi_set_cs(struct ch34x_device *ch34x_dev, u16 ienable_cs,
@@ -224,7 +225,7 @@ static void ch341_spi_set_cs(struct spi_device *spi, bool active)
 }
 
 bool ch347spi_get_hwcfg(struct ch34x_device *ch34x_dev,
-			stream_hw_cfgs *streamcfg)
+			struct ch34x_spi_hw_config *streamcfg)
 {
 	u8 *io = ch34x_dev->bulkout_buf;
 	int len, i;
@@ -279,7 +280,7 @@ exit:
 	return false;
 }
 
-void hwcfg_cpu_to_le(stream_hw_cfgs *hwcfg)
+void hwcfg_cpu_to_le(struct ch34x_spi_hw_config *hwcfg)
 {
 	hwcfg->spi_rw_interval = __cpu_to_le16(hwcfg->spi_rw_interval);
 	hwcfg->spi_initcfg.spi_direction =
@@ -302,7 +303,7 @@ void hwcfg_cpu_to_le(stream_hw_cfgs *hwcfg)
 		__cpu_to_le16(hwcfg->spi_initcfg.spi_crc_poly);
 }
 
-void hwcfg_le_to_cpu(stream_hw_cfgs *hwcfg)
+void hwcfg_le_to_cpu(struct ch34x_spi_hw_config *hwcfg)
 {
 	hwcfg->spi_rw_interval = __le16_to_cpu(hwcfg->spi_rw_interval);
 	hwcfg->spi_initcfg.spi_direction =
@@ -325,7 +326,8 @@ void hwcfg_le_to_cpu(stream_hw_cfgs *hwcfg)
 		__le16_to_cpu(hwcfg->spi_initcfg.spi_crc_poly);
 }
 
-bool spicfg_to_hwcfg(mspi_cfgs *spicfg, stream_hw_cfgs *hwcfg)
+bool spicfg_to_hwcfg(struct ch34x_spi_config *spicfg,
+		    struct ch34x_spi_hw_config *hwcfg)
 {
 	if (spicfg->imode > 3)
 		return false;
@@ -378,10 +380,10 @@ bool spicfg_to_hwcfg(mspi_cfgs *spicfg, stream_hw_cfgs *hwcfg)
 	return true;
 }
 
-bool ch347spi_init(struct ch34x_device *ch34x_dev, mspi_cfgs *spicfg)
+bool ch347spi_init(struct ch34x_device *ch34x_dev, struct ch34x_spi_config *spicfg)
 {
 	u8 *io = ch34x_dev->bulkout_buf;
-	stream_hw_cfgs hwcfg = { { 0 }, 0 };
+	struct ch34x_spi_hw_config hwcfg = { { 0 }, 0 };
 	int len, i;
 
 	if (!ch347spi_get_hwcfg(ch34x_dev, &hwcfg))
@@ -392,7 +394,7 @@ bool ch347spi_init(struct ch34x_device *ch34x_dev, mspi_cfgs *spicfg)
 
 	i = 0;
 	io[i++] = USB20_CMD_SPI_INIT;
-	len = sizeof(stream_hw_cfgs);
+	len = sizeof(struct ch34x_spi_hw_config);
 	io[i++] = (u8)(len & 0xFF);
 	io[i++] = (u8)((len >> 8) & 0xFF);
 	memcpy(&io[i], &hwcfg, len);
@@ -1440,7 +1442,7 @@ static int ch347_spi_setup(struct spi_device *spi)
 		ch34x_spi_maser_to_dev(spi->master);
 #endif
 
-	mspi_cfgs spicfg = { 0 };
+	struct ch34x_spi_config spicfg = { 0 };
 	u8 scale = 1;
 	int ret;
 	int i, j;

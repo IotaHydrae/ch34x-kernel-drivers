@@ -88,11 +88,11 @@
 	.bInterfaceNumber = (num)
 #endif
 
-typedef enum _CHIP_TYPE {
+enum ch34x_chip_type {
 	CHIP_CH341 = 0,
 	CHIP_CH347F = 1,
 	CHIP_CH347T = 2,
-} CHIP_TYPE;
+};
 
 struct ch34x_device;
 struct ch34x_gpio;
@@ -133,7 +133,7 @@ struct ch34x_device {
 
 	struct urb *intr_urb;
 
-	CHIP_TYPE chiptype;
+	enum ch34x_chip_type chiptype;
 	u16 firmver;
 	struct ch34x_gpio *gpio;
 	struct ch34x_spi *spi;
