@@ -610,6 +610,40 @@ static int ch34x_add_function_devices(struct ch34x_device *ch34x_dev)
 	return ret;
 }
 
+static struct platform_driver * const ch34x_platform_drivers[] = {
+	&ch34x_gpio_driver,
+	&ch34x_spi_driver,
+	&ch34x_i2c_driver,
+};
+
+/* Probing and bound USB interfaces share the platform drivers. */
+static DEFINE_MUTEX(ch34x_platform_lock);
+static unsigned int ch34x_platform_users;
+
+static int ch34x_get_platform_drivers(void)
+{
+	int ret = 0;
+
+	mutex_lock(&ch34x_platform_lock);
+	if (!ch34x_platform_users)
+		ret = platform_register_drivers(ch34x_platform_drivers,
+						ARRAY_SIZE(ch34x_platform_drivers));
+	if (!ret)
+		ch34x_platform_users++;
+	mutex_unlock(&ch34x_platform_lock);
+
+	return ret;
+}
+
+static void ch34x_put_platform_drivers(void)
+{
+	mutex_lock(&ch34x_platform_lock);
+	if (!--ch34x_platform_users)
+		platform_unregister_drivers(ch34x_platform_drivers,
+					    ARRAY_SIZE(ch34x_platform_drivers));
+	mutex_unlock(&ch34x_platform_lock);
+}
+
 static int ch34x_usb_probe(struct usb_interface *intf,
 			   const struct usb_device_id *id)
 {
@@ -752,12 +786,21 @@ static int ch34x_usb_probe(struct usb_interface *intf,
 			ch34x_dev->intr_in->bInterval);
 	}
 
+	ret = ch34x_get_platform_drivers();
+	if (ret) {
+		dev_err(&intf->dev, "Failed to register function drivers: %d\n",
+			ret);
+		goto error;
+	}
+
 	ret = ch34x_add_function_devices(ch34x_dev);
 	if (ret)
-		goto error;
+		goto put_platform_drivers;
 
 	return 0;
 
+put_platform_drivers:
+	ch34x_put_platform_drivers();
 error:
 	ch34x_stop_transport(ch34x_dev);
 	ch34x_usb_free_device(ch34x_dev);
@@ -838,6 +881,7 @@ static void ch34x_usb_disconnect(struct usb_interface *intf)
 	ch34x_stop_transport(ch34x_dev);
 	component_master_del(&intf->dev, &ch34x_component_ops);
 	mfd_remove_devices(&intf->dev);
+	ch34x_put_platform_drivers();
 	ch34x_usb_free_device(ch34x_dev);
 }
 
@@ -855,37 +899,7 @@ static struct usb_driver ch34x_usb_driver = {
 	.post_reset = ch34x_post_reset,
 };
 
-static struct platform_driver * const ch34x_platform_drivers[] = {
-	&ch34x_gpio_driver,
-	&ch34x_spi_driver,
-	&ch34x_i2c_driver,
-};
-
-static int __init ch34x_init(void)
-{
-	int ret;
-
-	ret = platform_register_drivers(ch34x_platform_drivers,
-					ARRAY_SIZE(ch34x_platform_drivers));
-	if (ret)
-		return ret;
-
-	ret = usb_register(&ch34x_usb_driver);
-	if (ret)
-		platform_unregister_drivers(ch34x_platform_drivers,
-					    ARRAY_SIZE(ch34x_platform_drivers));
-	return ret;
-}
-
-static void __exit ch34x_exit(void)
-{
-	usb_deregister(&ch34x_usb_driver);
-	platform_unregister_drivers(ch34x_platform_drivers,
-				    ARRAY_SIZE(ch34x_platform_drivers));
-}
-
-module_init(ch34x_init);
-module_exit(ch34x_exit);
+module_usb_driver(ch34x_usb_driver);
 
 MODULE_AUTHOR("WCH");
 MODULE_DESCRIPTION("CH347F USB to SPI/I2C/GPIO MFD driver");
