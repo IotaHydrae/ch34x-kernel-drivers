@@ -520,8 +520,8 @@ static int ch34x_i2c_platform_probe(struct platform_device *pdev)
 		return retval;
 	}
 
-	DEV_INFO(CH34X_USBDEV, "I2C controller connected to I2C bus %d",
-		 ch34x_dev->adapter.nr);
+	dev_info(CH34X_USBDEV, "%s: I2C controller connected to I2C bus %d\n",
+		 __func__, ch34x_dev->adapter.nr);
 
 	/* Create I2C slaves */
 #ifdef I2C_AUTOPROBE

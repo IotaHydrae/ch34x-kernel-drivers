@@ -1,12 +1,6 @@
 #ifndef _CH34X_H
 #define _CH34X_H
 
-#define DEBUG
-#define VERBOSE_DEBUG
-
-#undef DEBUG
-#undef VERBOSE_DEBUG
-
 #include <linux/kernel.h>
 #include <linux/errno.h>
 #include <linux/module.h>
@@ -25,12 +19,6 @@
 #include <linux/gpio/driver.h>
 
 #define CH34X_USBDEV (&(ch34x_dev->intf->dev))
-#define DEV_ERR(d, f, ...) \
-	dev_err(d, "%s: " f "\n", __FUNCTION__, ##__VA_ARGS__)
-#define DEV_DBG(d, f, ...) \
-	dev_dbg(d, "%s: " f "\n", __FUNCTION__, ##__VA_ARGS__)
-#define DEV_INFO(d, f, ...) \
-	dev_info(d, "%s: " f "\n", __FUNCTION__, ##__VA_ARGS__)
 
 #define DRIVER_AUTHOR "WCH"
 #define DRIVER_DESC "CH347F USB to SPI/I2C/GPIO MFD driver"

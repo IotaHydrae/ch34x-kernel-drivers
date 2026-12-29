@@ -149,8 +149,8 @@ static int ch34x_start_wb(struct ch34x_device *ch34x_dev,
 
 	rc = usb_submit_urb(wb->urb, GFP_ATOMIC);
 	if (rc < 0) {
-		DEV_ERR(CH34X_USBDEV,
-			"%s - usb_submit_urb(write bulk) failed: %d\n",
+		dev_err(CH34X_USBDEV,
+			"%s: usb_submit_urb(write bulk) failed: %d\n",
 			__func__, rc);
 		ch34x_write_done(ch34x_dev, wb);
 	}
@@ -168,8 +168,8 @@ static void ch34x_write_bulk_callback(struct urb *urb)
 		if (!(urb->status == -ENOENT ||
 		      urb->status == -ECONNRESET ||
 		      urb->status == -ESHUTDOWN))
-			DEV_ERR(CH34X_USBDEV,
-				"%s - Nonzero write bulk status received: %d\n",
+			dev_err(CH34X_USBDEV,
+				"%s: Nonzero write bulk status received: %d\n",
 				__func__, urb->status);
 
 		spin_lock(&ch34x_dev->err_lock);
@@ -259,8 +259,8 @@ retry:
 			ch34x_dev->bulkin_buf + actual, size - actual,
 			&rlen, 2000);
 		if (retval) {
-			DEV_ERR(CH34X_USBDEV,
-				"%s - Failed in usb_bulk_msg, error %d\n",
+			dev_err(CH34X_USBDEV,
+				"%s: Failed in usb_bulk_msg, error %d\n",
 				__func__, retval);
 			break;
 		}
@@ -382,47 +382,22 @@ static void ch34x_usb_complete_intr_urb(struct urb *urb)
 	u8 gpioindex;
 	bool triggered;
 	int i;
-	u16 io_status;
 	int gpiocount;
 
 	CHECK_PARAM(urb);
 	CHECK_PARAM(ch34x_dev = urb->context);
 
-	if (!urb->status) {
-		DEV_DBG(CH34X_USBDEV, "%d", urb->status);
-
-		if (ch34x_dev->chiptype == CHIP_CH347F)
-			gpiocount = CH347F_MPHSI_GPIOS;
-		else if (ch34x_dev->chiptype == CHIP_CH347T)
-			gpiocount = CH347T_MPHSI_GPIOS;
-		else
-			gpiocount = 0;
-
-		if (ch34x_dev->chiptype == CHIP_CH347F ||
-		    ch34x_dev->chiptype == CHIP_CH347T) {
-			for (i = 0; i < gpiocount; i++) {
-				gpioindex =
-					ch34x_dev->gpio_pins[i]->gpioindex;
-				if (gpioindex + 3 >= urb->actual_length)
-					continue;
-				triggered =
-					ch34x_dev->intrin_buf[gpioindex +
-							      3] &
-					BIT(3);
-				DEV_DBG(CH34X_USBDEV,
-					"GPIO status: irq_enable[%d]=%d gpioindex=%d triggered=%d",
-					i, ch34x_dev->irq_enabled[i],
-					gpioindex, triggered);
-				if (ch34x_dev->irq_enabled[i] && triggered)
-					ch34x_irq_check(ch34x_dev, i);
-			}
-		} else if (urb->actual_length >= 3) {
-			io_status = (ch34x_dev->intrin_buf[1] & 0x0F)
-					    << 8 |
-				    ch34x_dev->intrin_buf[2];
-			/* Bit7~Bit0<==>D7-D0, Bit8<==>ERR#, Bit9<==>PEMP, Bit10<==>INT#, Bit11<==>SLCT */
-			DEV_DBG(CH34X_USBDEV, "CH341 io_status: 0x%04x",
-				io_status);
+	if (!urb->status && (ch34x_dev->chiptype == CHIP_CH347F ||
+			     ch34x_dev->chiptype == CHIP_CH347T)) {
+		gpiocount = ch34x_dev->chiptype == CHIP_CH347F ?
+			    CH347F_MPHSI_GPIOS : CH347T_MPHSI_GPIOS;
+		for (i = 0; i < gpiocount; i++) {
+			gpioindex = ch34x_dev->gpio_pins[i]->gpioindex;
+			if (gpioindex + 3 >= urb->actual_length)
+				continue;
+			triggered = ch34x_dev->intrin_buf[gpioindex + 3] & BIT(3);
+			if (ch34x_dev->irq_enabled[i] && triggered)
+				ch34x_irq_check(ch34x_dev, i);
 		}
 	}
 
@@ -640,11 +615,10 @@ static int ch34x_usb_probe(struct usb_interface *intf,
 	int i, j;
 	int ret, length;
 
-	DEV_DBG(&intf->dev, "Connect device...");
-
 	ch34x_dev = kzalloc(sizeof(struct ch34x_device), GFP_KERNEL);
 	if (!ch34x_dev) {
-		DEV_ERR(&intf->dev, "Could not allocate device memory");
+		dev_err(&intf->dev, "%s: Could not allocate device memory\n",
+			__func__);
 		usb_put_dev(usb_dev);
 		return -ENOMEM;
 	}
@@ -658,17 +632,8 @@ static int ch34x_usb_probe(struct usb_interface *intf,
 	init_waitqueue_head(&ch34x_dev->wq_send);
 	iface_desc = intf->cur_altsetting;
 
-	DEV_DBG(CH34X_USBDEV, "bNumEndpoints=%d",
-		iface_desc->desc.bNumEndpoints);
-
 	for (i = 0; i < iface_desc->desc.bNumEndpoints; i++) {
 		endpoint = &iface_desc->endpoint[i].desc;
-
-		DEV_DBG(CH34X_USBDEV,
-			"    ->endpoint=%d type=%d dir=%d addr=%0x", i,
-			usb_endpoint_type(endpoint),
-			usb_endpoint_dir_in(endpoint),
-			usb_endpoint_num(endpoint));
 
 		if (usb_endpoint_is_bulk_in(endpoint)) {
 			if (ch34x_dev->bulkin_num == ARRAY_SIZE(ch34x_dev->bulk_in)) {
@@ -710,14 +675,16 @@ static int ch34x_usb_probe(struct usb_interface *intf,
 
 	ch34x_dev->bulkin_buf = kmalloc(MAX_BUFFER_LENGTH, GFP_KERNEL);
 	if (!ch34x_dev->bulkin_buf) {
-		DEV_ERR(CH34X_USBDEV, "Could not allocate bulkin buffer");
+		dev_err(CH34X_USBDEV, "%s: Could not allocate bulkin buffer\n",
+			__func__);
 		ret = -ENOMEM;
 		goto error;
 	}
 
 	ch34x_dev->bulkout_buf = kmalloc(MAX_BUFFER_LENGTH, GFP_KERNEL);
 	if (!ch34x_dev->bulkout_buf) {
-		DEV_ERR(CH34X_USBDEV, "Could not allocate bulkout buffer");
+		dev_err(CH34X_USBDEV, "%s: Could not allocate bulkout buffer\n",
+			__func__);
 		ret = -ENOMEM;
 		goto error;
 	}
@@ -755,7 +722,7 @@ static int ch34x_usb_probe(struct usb_interface *intf,
 				goto error;
 			}
 		}
-		DEV_DBG(CH34X_USBDEV, "Firmware version: 0x%x.",
+		dev_dbg(CH34X_USBDEV, "%s: Firmware version: 0x%x.\n", __func__,
 			ch34x_dev->firmver);
 	}
 
@@ -783,8 +750,6 @@ static int ch34x_usb_probe(struct usb_interface *intf,
 	if (ret)
 		goto error;
 
-	DEV_INFO(CH34X_USBDEV,
-		 "USB to SPI/I2C/GPIO adapter ch34x now attached.");
 	return 0;
 
 error:
@@ -863,8 +828,6 @@ static int ch34x_post_reset(struct usb_interface *intf)
 static void ch34x_usb_disconnect(struct usb_interface *intf)
 {
 	struct ch34x_device *ch34x_dev = usb_get_intfdata(intf);
-
-	DEV_INFO(CH34X_USBDEV, "CH34X adapter now disconnected");
 
 	ch34x_stop_transport(ch34x_dev);
 	component_master_del(&intf->dev, &ch34x_component_ops);

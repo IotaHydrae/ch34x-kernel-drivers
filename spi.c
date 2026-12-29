@@ -120,9 +120,9 @@ static void ch341_spi_set_cs(struct spi_device *spi, bool active)
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 	if (spi_get_chipselect(spi, 0) >= CH341_SPI_MAX_NUM_DEVICES) {
-		DEV_ERR(CH34X_USBDEV,
-			"Invalid CS value %d, 0~%d are available",
-			spi_get_chipselect(spi, 0),
+		dev_err(CH34X_USBDEV,
+			"%s: Invalid CS value %d, 0~%d are available\n",
+			__func__, spi_get_chipselect(spi, 0),
 			CH341_SPI_MAX_NUM_DEVICES - 1);
 	}
 	if (active)
@@ -133,9 +133,10 @@ static void ch341_spi_set_cs(struct spi_device *spi, bool active)
 			(1 << spi_get_chipselect(spi, 0));
 #else
 	if (spi->chip_select >= CH341_SPI_MAX_NUM_DEVICES) {
-		DEV_ERR(CH34X_USBDEV,
-			"Invalid CS value %d, 0~%d are available",
-			spi->chip_select, CH341_SPI_MAX_NUM_DEVICES - 1);
+		dev_err(CH34X_USBDEV,
+			"%s: Invalid CS value %d, 0~%d are available\n",
+			__func__, spi->chip_select,
+			CH341_SPI_MAX_NUM_DEVICES - 1);
 	}
 	if (active)
 		ch34x_dev->gpio_io_data &= ~(1 << spi->chip_select);
@@ -443,9 +444,9 @@ static bool ch347_spi_set_cs(struct spi_device *spi, bool active)
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 	if (spi_get_chipselect(spi, 0) >= CH347_SPI_MAX_NUM_DEVICES) {
-		DEV_ERR(CH34X_USBDEV,
-			"Invalid CS value %d, 0~%d are available",
-			spi_get_chipselect(spi, 0),
+		dev_err(CH34X_USBDEV,
+			"%s: Invalid CS value %d, 0~%d are available\n",
+			__func__, spi_get_chipselect(spi, 0),
 			CH347_SPI_MAX_NUM_DEVICES - 1);
 	}
 
@@ -455,9 +456,10 @@ static bool ch347_spi_set_cs(struct spi_device *spi, bool active)
 		ch34x_dev->spicfg.ics = 0x80 << 8;
 #else
 	if (spi->chip_select >= CH347_SPI_MAX_NUM_DEVICES) {
-		DEV_ERR(CH34X_USBDEV,
-			"Invalid CS value %d, 0~%d are available",
-			spi->chip_select, CH347_SPI_MAX_NUM_DEVICES - 1);
+		dev_err(CH34X_USBDEV,
+			"%s: Invalid CS value %d, 0~%d are available\n",
+			__func__, spi->chip_select,
+			CH347_SPI_MAX_NUM_DEVICES - 1);
 	}
 
 	if (spi->chip_select == 0)
@@ -507,8 +509,6 @@ static int ch341_spi_bitbang(struct ch34x_device *ch34x_dev,
 	u8 mode = spi->mode & SPI_MODE_3;
 	bool lsb = spi->mode & SPI_LSB_FIRST;
 
-	DEV_DBG(CH34X_USBDEV, "start");
-
 	/* Mask SPI GPIO data */
 	DATA &= ~MOSI_BIT & ~SCK_BIT & ~CS_MASK;
 
@@ -555,8 +555,6 @@ static int ch341_spi_bitbang(struct ch34x_device *ch34x_dev,
 		}
 		rx[b] = lsb ? ch341_spi_swap_byte(byte) : byte;
 	}
-
-	DEV_DBG(CH34X_USBDEV, "done");
 
 	return 0;
 }
@@ -1037,8 +1035,9 @@ static int ch347_spi_transfer_setup(struct ch34x_device *ch34x_dev,
 			/* Init SPI interface */
 			if (ch347spi_clockinit(ch34x_dev, clock_index) ==
 			    false) {
-				DEV_ERR(CH34X_USBDEV,
-					"Failed to init SPI clock.");
+				dev_err(CH34X_USBDEV,
+					"%s: Failed to init SPI clock.\n",
+					__func__);
 				ret = -EPROTO;
 				goto out;
 			} else
@@ -1048,8 +1047,9 @@ static int ch347_spi_transfer_setup(struct ch34x_device *ch34x_dev,
 		/* Init SPI interface */
 		if (ch347spi_init(ch34x_dev, &ch34x_dev->spicfg) ==
 		    false) {
-			DEV_ERR(CH34X_USBDEV,
-				"Failed to init SPI interface.");
+			dev_err(CH34X_USBDEV,
+				"%s: Failed to init SPI interface.\n",
+				__func__);
 			ret = -1;
 		} else
 			ret = 0;
@@ -1410,8 +1410,9 @@ static int ch347_spi_setup(struct spi_device *spi)
 #endif
 		if (ch34x_dev->chiptype == CHIP_CH347F) {
 			if (!ch347_func_switch(ch34x_dev, 0)) {
-				DEV_ERR(CH34X_USBDEV,
-					"Failed to init SPI1 CS1 of CH347F.");
+				dev_err(CH34X_USBDEV,
+					"%s: Failed to init SPI1 CS1 of CH347F.\n",
+					__func__);
 				return -EPROTO;
 			}
 		}
@@ -1493,10 +1494,6 @@ static int ch347_spi_setup(struct spi_device *spi)
 		}
 	}
 
-	DEV_DBG(CH34X_USBDEV,
-		"SPI configuration, mode:%d, max_speed_hz: %d, scale: %d, iclock: %d",
-		spicfg.imode, spi->max_speed_hz, scale, spicfg.iclock);
-
 	if (spi->mode & SPI_LSB_FIRST)
 		spicfg.ibyteorder = 0;
 	else
@@ -1544,7 +1541,8 @@ static int ch347_spi_setup(struct spi_device *spi)
 	    (ch34x_dev->chiptype == CHIP_CH347F)) {
 		/* Init SPI interface */
 		if (ch347spi_clockinit(ch34x_dev, clock_index) == false) {
-			DEV_ERR(CH34X_USBDEV, "Failed to init SPI clock.");
+			dev_err(CH34X_USBDEV, "%s: Failed to init SPI clock.\n",
+				__func__);
 			ret = -EPROTO;
 			goto exit;
 		} else
@@ -1552,7 +1550,8 @@ static int ch347_spi_setup(struct spi_device *spi)
 	}
 	/* Init SPI interface */
 	if (ch347spi_init(ch34x_dev, &spicfg) == false) {
-		DEV_ERR(CH34X_USBDEV, "Failed to init SPI interface.");
+		dev_err(CH34X_USBDEV, "%s: Failed to init SPI interface.\n",
+			__func__);
 		ret = -1;
 	} else
 		ret = 0;
@@ -1587,8 +1586,6 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 	if (!ch34x_dev)
 		return -ENODEV;
 
-	DEV_DBG(CH34X_USBDEV, "start");
-
 	/* Allocate a new SPI controller with a pointer to ch34x_device as device data */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 	ch34x_dev->master = spi_alloc_host(dev,
@@ -1598,7 +1595,8 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 		dev, sizeof(struct ch34x_device *));
 #endif
 	if (!ch34x_dev->master) {
-		DEV_ERR(CH34X_USBDEV, "SPI controller allocation failed");
+		dev_err(CH34X_USBDEV, "%s: SPI controller allocation failed\n",
+			__func__);
 		return -ENOMEM;
 	}
 
@@ -1655,22 +1653,24 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 	/* Register SPI controller */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 	if ((result = spi_register_controller(ch34x_dev->master))) {
-		DEV_ERR(CH34X_USBDEV, "Could not register SPI controller");
+		dev_err(CH34X_USBDEV, "%s: Could not register SPI controller\n",
+			__func__);
 		spi_controller_put(ch34x_dev->master);
 		ch34x_dev->master = NULL;
 		return result;
 	}
 #else
 	if ((result = spi_register_master(ch34x_dev->master))) {
-		DEV_ERR(CH34X_USBDEV, "Could not register SPI controller");
+		dev_err(CH34X_USBDEV, "%s: Could not register SPI controller\n",
+			__func__);
 		spi_master_put(ch34x_dev->master);
 		ch34x_dev->master = NULL;
 		return result;
 	}
 #endif
 
-	DEV_INFO(CH34X_USBDEV, "SPI controller connected to SPI bus %d",
-		 ch34x_dev->master->bus_num);
+	dev_info(CH34X_USBDEV, "%s: SPI controller connected to SPI bus %d\n",
+		 __func__, ch34x_dev->master->bus_num);
 
 	if (ch34x_dev->chiptype == CHIP_CH341) {
 		mutex_lock(&ch34x_dev->io_mutex);
@@ -1730,8 +1730,8 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 	/* Create and register a new SPI device */
 	slave = spi_new_device(ch34x_dev->master, &ch34x_spi_slaves[0]);
 	if (slave) {
-		DEV_INFO(CH34X_USBDEV, "SPI device spi%d.%d created",
-			 ch34x_spi_slaves[0].bus_num,
+		dev_info(CH34X_USBDEV, "%s: SPI device spi%d.%d created\n",
+			 __func__, ch34x_spi_slaves[0].bus_num,
 			 ch34x_spi_slaves[0].chip_select);
 	}
 
@@ -1748,8 +1748,6 @@ static int ch34x_spi_platform_probe(struct platform_device *pdev)
 		ch34x_spi_unregister(ch34x_dev);
 		return result;
 	}
-
-	DEV_DBG(CH34X_USBDEV, "done");
 
 	return 0;
 }
