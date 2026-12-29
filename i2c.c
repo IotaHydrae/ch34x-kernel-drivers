@@ -1,5 +1,5 @@
 /*
- * MPHSI I2C driver layer
+ * CH347F USB to I2C adapter
  *
  * Copyright (C) 2026 Nanjing Qinheng Microelectronics Co., Ltd.
  * Web: http://wch.cn
@@ -12,405 +12,249 @@
  *
  */
 
-#include <linux/component.h>
+#include <linux/device.h>
 #include <linux/i2c.h>
-#include <linux/platform_device.h>
+#include <linux/minmax.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/usb.h>
 
 #include "ch34x.h"
 
-#define I2C_AUTOPROBE
-#undef I2C_AUTOPROBE
+#define CH347F_I2C_PACKET_SIZE 512
+#define CH347F_I2C_MAX_COUNT 63
+#define CH347F_I2C_STREAM 0xaa
+#define CH347F_I2C_START 0x74
+#define CH347F_I2C_STOP 0x75
+#define CH347F_I2C_OUT 0x80
+#define CH347F_I2C_IN 0xc0
+#define CH347F_I2C_END 0x00
+#define CH347F_I2C_SET_100KHZ 0x61
+#define CH347F_I2C_NO_STRETCH 0x16
+#define CH347F_I2C_ACK 0x01
 
-static int ch34x_i2c_check_dev(struct ch34x_device *ch34x_dev, u8 addr)
+static const struct i2c_adapter_quirks ch347f_i2c_quirks = {
+	.flags = I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_CLK_STRETCH,
+	.max_write_len = CH34X_BUFFER_SIZE - 5,
+	.max_read_len = CH34X_BUFFER_SIZE - 5,
+	.max_comb_1st_msg_len = CH34X_BUFFER_SIZE - 3,
+	.max_comb_2nd_msg_len = CH34X_BUFFER_SIZE - 5,
+};
+
+static int ch347f_i2c_check_msgs(const struct i2c_msg *msgs, int num)
 {
-	int retval;
+	int i;
 
-	ch34x_dev->bulkout_buf[0] = CH341_CMD_I2C_STREAM;
-	ch34x_dev->bulkout_buf[1] = CH341_CMD_I2C_STM_STA;
-	ch34x_dev->bulkout_buf[2] =
-		CH341_CMD_I2C_STM_OUT; /* NOTE: must be zero length otherwise it
-					  messes up the device */
-	ch34x_dev->bulkout_buf[3] = (addr << 1) | 0x01;
-	ch34x_dev->bulkout_buf[4] = CH341_CMD_I2C_STM_IN;
-	ch34x_dev->bulkout_buf[5] = CH341_CMD_I2C_STM_STO;
-	ch34x_dev->bulkout_buf[6] = CH341_CMD_I2C_STM_END;
+	/* Zero-length messages work on their own as SMBus QUICK. */
+	if (num == 2 && (!msgs[0].len || !msgs[1].len))
+		return -EOPNOTSUPP;
 
-	retval = ch34x_usb_transfer(ch34x_dev, 6, 2);
-	if (retval < 0)
-		goto exit;
-
-	if (ch34x_dev->chiptype == CHIP_CH341) {
-		if (ch34x_dev->bulkin_buf[0] & 0x80) {
-			retval = -ETIMEDOUT;
-			goto exit;
-		}
-	} else {
-		if (ch34x_dev->bulkin_buf[0] == 0x00) {
-			retval = -ETIMEDOUT;
-			goto exit;
-		}
+	for (i = 0; i < num; i++) {
+		/* The core handles PEC and provides any DMA-safe buffers. */
+		if (msgs[i].flags &
+		    ~(I2C_M_RD | I2C_M_DMA_SAFE | I2C_CLIENT_PEC))
+			return -EOPNOTSUPP;
+		if (msgs[i].addr > 0x7f)
+			return -EINVAL;
 	}
-exit:
-	return retval;
+	return 0;
 }
 
-static int ch341_i2c_stream(struct ch34x_device *ch34x_dev, u32 txlen,
-			    void *txbuf, u32 rxlen, void *rxbuf)
+/* Pad the current packet when needed and start each packet with STREAM. */
+static int ch347f_i2c_packet_room(u8 *cmd, size_t *pos, size_t needed)
 {
-	int i, j, len;
-	int retval = 0;
-	u8 *io = ch34x_dev->bulkout_buf;
+	size_t room = CH347F_I2C_PACKET_SIZE - *pos % CH347F_I2C_PACKET_SIZE;
 
-	i = 0;
-	io[i++] = CH341_CMD_I2C_STREAM;
-	io[i++] = CH341_CMD_I2C_STM_STA;
-
-	if (txlen) {
-		for (j = 0; j < txlen;) {
-			len = CH341_USB_MAX_BULK_SIZE -
-			      i % CH341_USB_MAX_BULK_SIZE;
-			if (len <= 2) {
-				while (len--)
-					io[i++] = CH341_CMD_I2C_STM_END;
-				len = CH341_USB_MAX_BULK_SIZE;
-			}
-			if (len >= CH341_USB_MAX_BULK_SIZE) {
-				io[i++] = CH341_CMD_I2C_STREAM;
-				len = CH341_USB_MAX_BULK_SIZE - 1;
-			}
-			len--;
-			len--;
-			if (len > txlen - j)
-				len = txlen - j;
-			io[i++] = (u8)(CH341_CMD_I2C_STM_OUT | len);
-			while (len--)
-				io[i++] = *((u8 *)txbuf + j++);
-		}
+	/* The transfer buffer holds a whole number of packets. */
+	if (*pos >= CH34X_BUFFER_SIZE)
+		return -EMSGSIZE;
+	if (room < needed) {
+		memset(cmd + *pos, CH347F_I2C_END, room);
+		*pos += room;
+		if (*pos == CH34X_BUFFER_SIZE)
+			return -EMSGSIZE;
+		room = CH347F_I2C_PACKET_SIZE;
 	}
-
-	if (rxlen) {
-		len = CH341_USB_MAX_BULK_SIZE -
-		      i % CH341_USB_MAX_BULK_SIZE;
-		if (len <= 3) {
-			while (len--)
-				io[i++] = CH341_CMD_I2C_STM_END;
-			len = CH341_USB_MAX_BULK_SIZE;
-		}
-		if (len >= CH341_USB_MAX_BULK_SIZE)
-			io[i++] = CH341_CMD_I2C_STREAM;
-		if (txlen > 1) {
-			io[i++] = CH341_CMD_I2C_STM_STA;
-			io[i++] = (u8)(CH341_CMD_I2C_STM_OUT | 1);
-			io[i++] = *(u8 *)txbuf | 0x01;
-		} else if (txlen) {
-			i--;
-			io[i++] = *(u8 *)txbuf | 0x01;
-		}
-		for (j = 1; j < rxlen;) {
-			len = CH341_USB_MAX_BULK_SIZE -
-			      i % CH341_USB_MAX_BULK_SIZE;
-			if (len <= 1) {
-				if (len)
-					io[i++] = CH341_CMD_I2C_STM_END;
-				len = CH341_USB_MAX_BULK_SIZE;
-			}
-			if (len >= CH341_USB_MAX_BULK_SIZE)
-				io[i++] = CH341_CMD_I2C_STREAM;
-			len = (rxlen - j) >= CH341_USB_MAX_BULK_SIZE ?
-				      CH341_USB_MAX_BULK_SIZE :
-				      (rxlen - j);
-			io[i++] = (u8)(CH341_CMD_I2C_STM_IN | len);
-			j += len;
-			if (len >= CH341_USB_MAX_BULK_SIZE) {
-				io[i] = CH341_CMD_I2C_STM_END;
-				i += CH341_USB_MAX_BULK_SIZE -
-				     i % CH341_USB_MAX_BULK_SIZE;
-			}
-		}
-		len = CH341_USB_MAX_BULK_SIZE -
-		      i % CH341_USB_MAX_BULK_SIZE;
-		if (len <= 1) {
-			if (len)
-				io[i++] = CH341_CMD_I2C_STM_END;
-			len = CH341_USB_MAX_BULK_SIZE;
-		}
-		if (len >= CH341_USB_MAX_BULK_SIZE)
-			io[i++] = CH341_CMD_I2C_STREAM;
-		io[i++] = CH341_CMD_I2C_STM_IN;
+	if (room == CH347F_I2C_PACKET_SIZE) {
+		cmd[(*pos)++] = CH347F_I2C_STREAM;
+		room--;
 	}
-	len = CH341_USB_MAX_BULK_SIZE - i % CH341_USB_MAX_BULK_SIZE;
-	if (len <= 1) {
-		if (len)
-			io[i++] = CH341_CMD_I2C_STM_END;
-		len = CH341_USB_MAX_BULK_SIZE;
-	}
-	if (len >= CH341_USB_MAX_BULK_SIZE)
-		io[i++] = CH341_CMD_I2C_STREAM;
-	io[i++] = CH341_CMD_I2C_STM_STO;
-	io[i++] = CH341_CMD_I2C_STM_END;
-	len = 0;
-
-	if (rxlen) {
-		len = ch34x_usb_transfer(ch34x_dev, i, rxlen);
-		if (len != rxlen) {
-			retval = -EPROTO;
-			goto error;
-		}
-		memcpy(rxbuf, ch34x_dev->bulkin_buf, rxlen);
-	} else {
-		len = ch34x_usb_transfer(ch34x_dev, i, 0);
-		if (len != i) {
-			retval = -EPROTO;
-			goto error;
-		}
-	}
-error:
-	return retval;
+	return room;
 }
 
-static int ch347_i2c_stream(struct ch34x_device *ch34x_dev, u32 txlen,
-			    void *txbuf, u32 rxlen, void *rxbuf)
+static int ch347f_i2c_encode_write(u8 *cmd, size_t *pos, u8 addr,
+				   const u8 *data, size_t len)
 {
-	int i, j, k, len;
-	int retval = 0;
-	int ackbits = 0;
-	int t_ackbits;
-	int packnum = 1;
-	int readnum = 0;
-	u8 *io = ch34x_dev->bulkout_buf;
+	bool send_addr = true;
 
-	i = 0;
-	ackbits = 0;
-	io[i++] = CH341_CMD_I2C_STREAM;
-	io[i++] = CH341_CMD_I2C_STM_STA;
+	do {
+		size_t count;
+		int room;
 
-	if (txlen) {
-		for (j = 0; j < txlen;) {
-			len = CH347_USB_BULK_EPSIZE -
-			      i % CH347_USB_BULK_EPSIZE;
-			if (len <= 2) {
-				while (len--)
-					io[i++] = CH341_CMD_I2C_STM_END;
-				len = CH347_USB_BULK_EPSIZE;
-			}
-			if (len >= CH347_USB_BULK_EPSIZE) {
-				io[i++] = CH341_CMD_I2C_STREAM;
-				len = CH347_USB_BULK_EPSIZE - 1;
-				packnum++;
-			}
-			len--;
-			len--;
-			if (len > CH347_CMD_I2C_STM_MAX)
-				len = CH347_CMD_I2C_STM_MAX;
-			if (len > txlen - j)
-				len = txlen - j;
-			io[i++] = (u8)(CH341_CMD_I2C_STM_OUT | len);
-			ackbits += len;
-			while (len--)
-				io[i++] = *((u8 *)txbuf + j++);
+		room = ch347f_i2c_packet_room(cmd, pos, 3);
+		if (room < 0)
+			return room;
+		/* Leave space for the OUT command and one spare byte. */
+		count = min3((size_t)(room - 2), (size_t)CH347F_I2C_MAX_COUNT,
+			     len + send_addr);
+		cmd[(*pos)++] = CH347F_I2C_OUT | count;
+		if (send_addr) {
+			cmd[(*pos)++] = addr;
+			count--;
+			send_addr = false;
 		}
-	}
-
-	if (rxlen) {
-		len = CH347_USB_BULK_EPSIZE - i % CH347_USB_BULK_EPSIZE;
-		if (len <= 3) {
-			while (len--)
-				io[i++] = CH341_CMD_I2C_STM_END;
-			len = CH347_USB_BULK_EPSIZE;
+		if (count) {
+			memcpy(cmd + *pos, data, count);
+			data += count;
+			*pos += count;
+			len -= count;
 		}
-		if (len >= CH347_USB_BULK_EPSIZE)
-			io[i++] = CH341_CMD_I2C_STREAM;
-		if (txlen > 1) {
-			io[i++] = CH341_CMD_I2C_STM_STA;
-			io[i++] = (u8)(CH341_CMD_I2C_STM_OUT | 1);
-			io[i++] = *(u8 *)txbuf | 0x01;
-			ackbits += 1;
-		} else if (txlen) {
-			i--;
-			io[i++] = *(u8 *)txbuf | 0x01;
-		}
-		t_ackbits = ackbits;
-		for (j = 1; j < rxlen;) {
-			len = CH347_USB_BULK_EPSIZE -
-			      i % CH347_USB_BULK_EPSIZE;
-			if (len <= 1) {
-				if (len)
-					io[i++] = CH341_CMD_I2C_STM_END;
-				len = CH347_USB_BULK_EPSIZE;
-			}
-			if (len >= CH347_USB_BULK_EPSIZE) {
-				io[i++] = CH341_CMD_I2C_STREAM;
-				packnum++;
-			}
-			len = (rxlen - j) >= CH347_CMD_I2C_STM_MAX ?
-				      CH347_CMD_I2C_STM_MAX :
-				      (rxlen - j);
-			if ((readnum + len) >=
-			    (CH347_USB_BULK_EPSIZE - t_ackbits)) {
-				len = CH347_USB_BULK_EPSIZE -
-				      i % CH347_USB_BULK_EPSIZE;
-				while (len--)
-					io[i++] = CH341_CMD_I2C_STM_END;
-				readnum = 0;
-				t_ackbits = 0;
-				continue;
-			}
-			io[i++] = (u8)(CH341_CMD_I2C_STM_IN | len);
-			j += len;
-			readnum += len;
-		}
-		len = CH347_USB_BULK_EPSIZE - i % CH347_USB_BULK_EPSIZE;
-		if (len <= 1) {
-			if (len)
-				io[i++] = CH341_CMD_I2C_STM_END;
-			len = CH347_USB_BULK_EPSIZE;
-		}
-		if (len >= CH347_USB_BULK_EPSIZE)
-			io[i++] = CH341_CMD_I2C_STREAM;
-		io[i++] = CH341_CMD_I2C_STM_IN;
-	}
-	len = CH347_USB_BULK_EPSIZE - i % CH347_USB_BULK_EPSIZE;
-	if (len <= 1) {
-		if (len)
-			io[i++] = CH341_CMD_I2C_STM_END;
-		len = CH347_USB_BULK_EPSIZE;
-	}
-	if (len >= CH347_USB_BULK_EPSIZE)
-		io[i++] = CH341_CMD_I2C_STREAM;
-	io[i++] = CH341_CMD_I2C_STM_STO;
-	io[i++] = CH341_CMD_I2C_STM_END;
-	len = 0;
-
-	if (rxlen) {
-		len = ch34x_usb_transfer(ch34x_dev, i,
-					 rxlen + ackbits);
-		if (len != (rxlen + ackbits)) {
-			retval = -EPROTO;
-			goto error;
-		}
-
-		for (k = 0; k < ackbits; k++) {
-			if (ch34x_dev->bulkin_buf[k] != 0x01) {
-				retval = -EPROTO;
-				goto error;
-			}
-		}
-		len -= ackbits;
-		memmove(ch34x_dev->bulkin_buf,
-			ch34x_dev->bulkin_buf + ackbits, len);
-		memcpy(rxbuf, ch34x_dev->bulkin_buf, rxlen);
-	} else {
-		len = ch34x_usb_transfer(ch34x_dev, i, ackbits);
-		if (len != ackbits) {
-			retval = -EPROTO;
-			goto error;
-		}
-
-		for (k = 0; k < ackbits; k++) {
-			if (ch34x_dev->bulkin_buf[k] != 0x01) {
-				retval = -EPROTO;
-				goto error;
-			}
-		}
-	}
-error:
-	return retval;
+	} while (len);
+	return 0;
 }
 
-static int ch34x_i2c_xfer(struct i2c_adapter *adapter,
-			  struct i2c_msg *msgs, int num)
+/* len is nonzero. packet_reply includes ACK bytes in the initial reply. */
+static int ch347f_i2c_encode_read(u8 *cmd, size_t *pos, size_t len,
+				  size_t packet_reply)
 {
-	struct ch34x_device *ch34x_dev =
-		(struct ch34x_device *)adapter->algo_data;
-	int retval;
-	u8 *txbuf;
+	int room;
 
-	txbuf = kmalloc(MAX_BUFFER_LENGTH * 2, GFP_KERNEL);
-	if (!txbuf)
-		return -ENOMEM;
+	while (len > 1) {
+		size_t count = min_t(size_t, len - 1, CH347F_I2C_MAX_COUNT);
 
-	mutex_lock(&ch34x_dev->io_mutex);
-
-	if (ch34x_dev->chiptype == CHIP_CH341) {
-		retval = ch34x_i2c_check_dev(ch34x_dev, msgs[0].addr);
-		if (retval < 0)
-			goto exit;
+		room = ch347f_i2c_packet_room(cmd, pos, 2);
+		if (room < 0)
+			return room;
+		/* Keep one byte free in a reply packet for the final IN. */
+		if (packet_reply + count >= CH347F_I2C_PACKET_SIZE) {
+			memset(cmd + *pos, CH347F_I2C_END, room);
+			*pos += room;
+			packet_reply = 0;
+			continue;
+		}
+		cmd[(*pos)++] = CH347F_I2C_IN | count;
+		len -= count;
+		packet_reply += count;
 	}
-
-	if (num == 1) {
-		/* Size larger than endpoint max transfer size */
-		if ((msgs[0].len + 5) > MAX_BUFFER_LENGTH) {
-			retval = -EINVAL;
-			goto exit;
-		}
-
-		if (msgs[0].flags & I2C_M_RD) {
-			txbuf[0] = (msgs[0].addr << 1) | 0x01;
-			if (ch34x_dev->chiptype == CHIP_CH341)
-				retval = ch341_i2c_stream(ch34x_dev, 0x01,
-							  txbuf,
-							  msgs[0].len,
-							  msgs[0].buf);
-			else
-				retval = ch347_i2c_stream(ch34x_dev, 0x01,
-							  txbuf,
-							  msgs[0].len,
-							  msgs[0].buf);
-			if (retval < 0)
-				goto exit;
-		} else {
-			txbuf[0] = msgs[0].addr << 1;
-			memcpy(&txbuf[1], msgs[0].buf, msgs[0].len);
-			if (ch34x_dev->chiptype == CHIP_CH341)
-				retval = ch341_i2c_stream(ch34x_dev,
-							  msgs[0].len + 1,
-							  txbuf, 0, NULL);
-			else
-				retval = ch347_i2c_stream(ch34x_dev,
-							  msgs[0].len + 1,
-							  txbuf, 0, NULL);
-			if (retval < 0)
-				goto exit;
-		}
-	} else if (num == 2) {
-		if (!(msgs[0].flags & I2C_M_RD) &&
-		    (msgs[1].flags & I2C_M_RD)) {
-			/* Size larger than endpoint max transfer size */
-			if (((msgs[0].len + 3) > MAX_BUFFER_LENGTH) ||
-			    ((msgs[1].len + 5) > MAX_BUFFER_LENGTH)) {
-				retval = -EIO;
-				goto exit;
-			}
-			txbuf[0] = msgs[0].addr << 1;
-			memcpy(&txbuf[1], msgs[0].buf, msgs[0].len);
-			if (ch34x_dev->chiptype == CHIP_CH341)
-				retval = ch341_i2c_stream(
-					ch34x_dev, msgs[0].len + 1, txbuf,
-					msgs[1].len, msgs[1].buf);
-			else
-				retval = ch347_i2c_stream(
-					ch34x_dev, msgs[0].len + 1, txbuf,
-					msgs[1].len, msgs[1].buf);
-			if (retval < 0)
-				goto exit;
-		} else {
-			retval = -EIO;
-			goto exit;
-		}
-	} else {
-		dev_err(&adapter->dev,
-			"This case(num > 2) has not been support now\n");
-		retval = -EIO;
-		goto exit;
-	}
-
-exit:
-	mutex_unlock(&ch34x_dev->io_mutex);
-	kfree(txbuf);
-	return retval < 0 ? retval : num;
+	room = ch347f_i2c_packet_room(cmd, pos, 2);
+	if (room < 0)
+		return room;
+	/* IN without a count reads the final byte and sends NACK. */
+	cmd[(*pos)++] = CH347F_I2C_IN;
+	return 0;
 }
 
-static u32 ch34x_i2c_func(struct i2c_adapter *adap)
+static int ch347f_i2c_encode(u8 *cmd, const struct i2c_msg *msg,
+			     size_t write_len, size_t read_len, bool restart,
+			     size_t ack_len)
+{
+	size_t pos = 0;
+	u8 addr = (msg->addr << 1) | (msg->flags & I2C_M_RD);
+	int room, ret;
+
+	cmd[pos++] = CH347F_I2C_STREAM;
+	cmd[pos++] = CH347F_I2C_START;
+	ret = ch347f_i2c_encode_write(cmd, &pos, addr, msg->buf, write_len);
+	if (ret)
+		return ret;
+	if (restart) {
+		room = ch347f_i2c_packet_room(cmd, &pos, 4);
+		if (room < 0)
+			return room;
+		cmd[pos++] = CH347F_I2C_START;
+		cmd[pos++] = CH347F_I2C_OUT | 1;
+		cmd[pos++] = addr | 1;
+	}
+	if (read_len) {
+		ret = ch347f_i2c_encode_read(cmd, &pos, read_len, ack_len);
+		if (ret)
+			return ret;
+	}
+
+	room = ch347f_i2c_packet_room(cmd, &pos, 2);
+	if (room < 0)
+		return room;
+	cmd[pos++] = CH347F_I2C_STOP;
+	cmd[pos++] = CH347F_I2C_END;
+	return pos;
+}
+
+static int ch347f_i2c_read_reply(struct ch34x_device *dev, size_t reply_len,
+				 size_t ack_len, bool restart,
+				 struct i2c_msg *read_msg)
+{
+	u8 *reply = dev->rx_buf;
+	const u8 *bad_ack;
+	int actual, ret;
+
+	actual = ch34x_usb_rx(dev, reply, reply_len);
+	if (actual < 0)
+		return actual;
+	/* An address NACK can end the reply after a single zero byte. */
+	if (actual == 1 && !reply[0])
+		return -ENXIO;
+	ret = ch34x_usb_rx_exact(dev, reply + actual, reply_len - actual);
+	if (ret)
+		return ret;
+
+	bad_ack = memchr_inv(reply, CH347F_I2C_ACK, ack_len);
+	if (bad_ack) {
+		if (*bad_ack)
+			return -EPROTO;
+		if (bad_ack == reply ||
+		    (restart && bad_ack == reply + ack_len - 1))
+			return -ENXIO;
+		return -EREMOTEIO;
+	}
+	if (read_msg && read_msg->len)
+		memcpy(read_msg->buf, reply + ack_len, read_msg->len);
+	return 0;
+}
+
+static int ch34x_i2c_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs,
+			  int num)
+{
+	struct ch34x_device *dev = adapter->algo_data;
+	struct i2c_msg *read_msg = NULL;
+	size_t write_len, read_len, ack_len, reply_len;
+	bool restart;
+	int cmd_len, ret;
+
+	ret = ch347f_i2c_check_msgs(msgs, num);
+	if (ret)
+		return ret;
+
+	/* The adapter quirks enforce a single message or same-address write/read. */
+	if (num == 2)
+		read_msg = &msgs[1];
+	else if (msgs[0].flags & I2C_M_RD)
+		read_msg = &msgs[0];
+	write_len = msgs[0].flags & I2C_M_RD ? 0 : msgs[0].len;
+	read_len = read_msg ? read_msg->len : 0;
+	restart = num == 2;
+	ack_len = 1 + write_len + restart;
+	reply_len = ack_len + read_len;
+	if (reply_len > CH34X_BUFFER_SIZE)
+		return -EMSGSIZE;
+
+	mutex_lock(&dev->io_mutex);
+	cmd_len = ch347f_i2c_encode(dev->tx_buf, msgs, write_len, read_len,
+				    restart, ack_len);
+	if (cmd_len < 0) {
+		ret = cmd_len;
+		goto unlock;
+	}
+	ret = ch34x_exchange_locked(dev, cmd_len, 0);
+	if (!ret)
+		ret = ch347f_i2c_read_reply(dev, reply_len, ack_len, restart,
+					    read_msg);
+unlock:
+	mutex_unlock(&dev->io_mutex);
+	return ret ? ret : num;
+}
+
+static u32 ch34x_i2c_func(struct i2c_adapter *adapter)
 {
 	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL;
 }
@@ -420,221 +264,40 @@ static const struct i2c_algorithm ch34x_i2c_algorithm = {
 	.functionality = ch34x_i2c_func,
 };
 
-static int ch34x_mphsi_i2c_init(struct ch34x_device *ch34x_dev, u8 speed)
+static int ch347f_i2c_set_option_locked(struct ch34x_device *dev, u8 option)
 {
-	int retval;
-
-	if ((ch34x_dev->chiptype == CHIP_CH341 ||
-	     (ch34x_dev->chiptype == CHIP_CH347T &&
-	      ch34x_dev->firmver < 0x0341)) && speed > 3)
-		return -EINVAL;
-
-	mutex_lock(&ch34x_dev->io_mutex);
-	ch34x_dev->bulkout_buf[0] = CH341_CMD_I2C_STREAM;
-	ch34x_dev->bulkout_buf[1] = CH341_CMD_I2C_STM_SET | speed;
-	ch34x_dev->bulkout_buf[2] = CH341_CMD_I2C_STM_END;
-	retval = ch34x_usb_transfer(ch34x_dev, 3, 0);
-	mutex_unlock(&ch34x_dev->io_mutex);
-
-	return retval < 0 ? -EIO : 0;
+	dev->tx_buf[0] = CH347F_I2C_STREAM;
+	dev->tx_buf[1] = option;
+	dev->tx_buf[2] = CH347F_I2C_END;
+	return ch34x_exchange_locked(dev, 3, 0);
 }
 
-static int ch34x_mphsi_i2c_setstretch(struct ch34x_device *ch34x_dev,
-				      bool enable)
+int ch34x_i2c_probe(struct device *dev, struct ch34x_device *ch34x)
 {
-	int retval;
-
-	if ((ch34x_dev->firmver < 0x0341) &&
-	    (ch34x_dev->chiptype != CHIP_CH347F))
-		return 0;
-
-	mutex_lock(&ch34x_dev->io_mutex);
-
-	/* Set ch34x I2C speed */
-	ch34x_dev->bulkout_buf[0] = CH341_CMD_I2C_STREAM;
-	if (enable)
-		ch34x_dev->bulkout_buf[1] = CH347_CMD_I2C_STRETCH_Y;
-	else
-		ch34x_dev->bulkout_buf[1] = CH347_CMD_I2C_STRETCH_N;
-	ch34x_dev->bulkout_buf[2] = CH341_CMD_I2C_STM_END;
-	retval = ch34x_usb_transfer(ch34x_dev, 3, 0);
-	if (retval < 0)
-		retval = -EIO;
-	else
-		retval = 0;
-
-	mutex_unlock(&ch34x_dev->io_mutex);
-	return retval;
-}
-
-static int ch34x_i2c_bind(struct device *dev, struct device *parent, void *data)
-{
-	struct ch34x_device *ch34x_dev = data;
 	struct i2c_adapter *adapter;
-	int retval;
-
-	if (ch34x_dev->chiptype == CHIP_CH347F &&
-	    !ch347_func_switch(ch34x_dev, 3)) {
-		dev_err(dev, "CH347F switch I2C failed\n");
-		return -EPROTO;
-	}
-
-	retval = ch34x_mphsi_i2c_init(ch34x_dev, I2C_SPEED_100K);
-	if (retval < 0) {
-		dev_err(dev, "Init I2C speed failed\n");
-		return retval;
-	}
-
-	if ((ch34x_dev->chiptype == CHIP_CH347T &&
-	     ch34x_dev->firmver >= 0x0341) ||
-	    ch34x_dev->chiptype == CHIP_CH347F) {
-		retval = ch34x_mphsi_i2c_setstretch(ch34x_dev, false);
-		if (retval < 0) {
-			dev_err(dev, "Set I2C stretch function failed\n");
-			return retval;
-		}
-	}
+	int ret;
 
 	adapter = devm_kzalloc(dev, sizeof(*adapter), GFP_KERNEL);
 	if (!adapter)
 		return -ENOMEM;
 
+	mutex_lock(&ch34x->io_mutex);
+	ret = ch347f_i2c_set_option_locked(ch34x, CH347F_I2C_SET_100KHZ);
+	if (!ret)
+		ret = ch347f_i2c_set_option_locked(ch34x,
+						   CH347F_I2C_NO_STRETCH);
+	mutex_unlock(&ch34x->io_mutex);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to configure I2C controller\n");
+
 	adapter->owner = THIS_MODULE;
 	adapter->algo = &ch34x_i2c_algorithm;
-	adapter->algo_data = ch34x_dev;
+	adapter->algo_data = ch34x;
+	adapter->quirks = &ch347f_i2c_quirks;
 	adapter->dev.parent = dev;
 	snprintf(adapter->name, sizeof(adapter->name),
-		 "ch34x-mphsi-i2c at bus %03d device %03d",
-		 ch34x_dev->usb_dev->bus->busnum,
-		 ch34x_dev->usb_dev->devnum);
-	ch34x_dev->i2c = adapter;
-	return 0;
+		 "ch34x-mfd-i2c at bus %03d device %03d",
+		 ch34x->usb_dev->bus->busnum, ch34x->usb_dev->devnum);
+	return devm_i2c_add_adapter(dev, adapter);
 }
-
-static void ch34x_i2c_unbind(struct device *dev, struct device *parent, void *data)
-{
-	struct ch34x_device *ch34x_dev = data;
-
-	ch34x_dev->i2c = NULL;
-}
-
-int ch34x_i2c_register(struct ch34x_device *ch34x_dev)
-{
-	struct i2c_adapter *adapter = ch34x_dev->i2c;
-	struct device *dev = adapter->dev.parent;
-	int retval;
-#ifdef I2C_AUTOPROBE
-	struct i2c_board_info ch34x_i2c_slaves[3] = { 0 };
-	struct i2c_client *client;
-	int gpio_index;
-	int irq;
-#endif
-
-	/* Attach to I2C layer */
-	retval = i2c_add_adapter(adapter);
-	if (retval < 0) {
-		dev_err(dev, "Register I2C controller failed\n");
-		return retval;
-	}
-
-	dev_info(CH34X_USBDEV, "%s: I2C controller connected to I2C bus %d\n",
-		 __func__, adapter->nr);
-
-	/* Create I2C slaves */
-#ifdef I2C_AUTOPROBE
-	/*
-	 * The modalias parameter should match with the driver name of I2C device driver, such as:
-	 * 
-	 * static const struct i2c_device_id at24_ids[] = {
-	 *     { "at24", 0 },
-	 * };
-	 * 
-	 */
-	strcpy(ch34x_i2c_slaves[0].type, "at24");
-	/* I2C device address, generally specified by the device side, can be obtained using i2c-tools */
-	ch34x_i2c_slaves[0].addr = 0x50;
-
-	/**
-	 * If the I2C device driver uses interrupt I/O, there are two cases:
-	 * Case 1: Using extended GPIO of chip as the interrupt I/O
-	 *      The gpio_index variable indicates the hardware GPIO pin index of chip
-	 *      (CH347F: 0-7, corresponding to GPIO0-7;
-	 *       CH347T: 0-2, corresponding to GPIO4/6/7)
-	 * Case 2: Using the SoC's GPIO as the interrupt I/O
-	 *      The gpio_index variable indicates the corresponding GPIO number.
-	 *      Generally, you can view the gpiochip/base+index value in the system's /sys/class/gpio directory
-	 * 
-	 * Example 1: Using GPIO2 of CH347F as the interrupt I/O
-	 * gpio_index = 2;
-	 * ch34x_i2c_slaves[0].irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
-	 * 
-	 * Example 2: Using the SoC's GPIO as the interrupt I/O
-	 * gpio_index = 505;
-	 * ch34x_i2c_slaves[0].irq = gpio_to_irq(gpio_index);
-	 * 
-	 * Note: If the I2C device driver does not require interrupt I/O, ignore the above instructions!
-	 */
-	gpio_index = 2;
-	irq = ch34x_gpio_irq(ch34x_dev, gpio_index);
-	if (irq > 0)
-		ch34x_i2c_slaves[0].irq = irq;
-
-	/* Create and register a new I2C device */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
-	client = i2c_new_client_device(adapter,
-				       &ch34x_i2c_slaves[0]);
-#else
-	client = i2c_new_device(adapter, &ch34x_i2c_slaves[0]);
-#endif
-	if (IS_ERR_OR_NULL(client)) {
-		dev_err(dev, "Add new I2C client failed\n");
-		retval = client ? PTR_ERR(client) : -ENODEV;
-		i2c_del_adapter(adapter);
-		return retval;
-	}
-
-	/**
-	* If using a 1-master-to-multiple-slave configuration, 
-	* you can continue adding the above code to create and register more I2C devices.
-	*/
-#endif
-
-	return 0;
-}
-
-void ch34x_i2c_unregister(struct ch34x_device *ch34x_dev)
-{
-	i2c_del_adapter(ch34x_dev->i2c);
-}
-
-static const struct component_ops ch34x_i2c_component_ops = {
-	.bind = ch34x_i2c_bind,
-	.unbind = ch34x_i2c_unbind,
-};
-
-static int ch34x_i2c_platform_probe(struct platform_device *pdev)
-{
-	return component_add(&pdev->dev, &ch34x_i2c_component_ops);
-}
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-static void ch34x_i2c_platform_remove(struct platform_device *pdev)
-#else
-static int ch34x_i2c_platform_remove(struct platform_device *pdev)
-#endif
-{
-	component_del(&pdev->dev, &ch34x_i2c_component_ops);
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-	return 0;
-#endif
-}
-
-struct platform_driver ch34x_i2c_driver = {
-	.probe = ch34x_i2c_platform_probe,
-	.remove = ch34x_i2c_platform_remove,
-	.driver = {
-		.name = CH34X_I2C_CELL,
-		.suppress_bind_attrs = true,
-		.probe_type = PROBE_FORCE_SYNCHRONOUS,
-	},
-};
