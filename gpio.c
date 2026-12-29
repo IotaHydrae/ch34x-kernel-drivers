@@ -81,8 +81,12 @@ static void ch34x_irq_enable_control(struct irq_data *data, bool enable)
 	struct ch34x_device *ch34x_dev;
 	int irq;
 	unsigned long flags;
-	CHECK_PARAM(data &&
-		    (ch34x_dev = irq_data_get_irq_chip_data(data)));
+
+	if (!data)
+		return;
+	ch34x_dev = irq_data_get_irq_chip_data(data);
+	if (!ch34x_dev)
+		return;
 
 	/* Calculate local IRQ */
 	irq = data->irq - ch34x_dev->irq_base;
@@ -114,9 +118,11 @@ static int ch34x_irq_set_type(struct irq_data *data, unsigned int type)
 	struct ch34x_device *ch34x_dev;
 	int irq;
 
-	CHECK_PARAM_RET(data && (ch34x_dev =
-					 irq_data_get_irq_chip_data(data)),
-			-EINVAL);
+	if (!data)
+		return -EINVAL;
+	ch34x_dev = irq_data_get_irq_chip_data(data);
+	if (!ch34x_dev)
+		return -EINVAL;
 
 	/* Calculate local IRQ */
 	irq = data->irq - ch34x_dev->irq_base;
@@ -179,7 +185,8 @@ static int ch34x_irq_probe(struct ch34x_device *ch34x_dev)
 	int i;
 	int result;
 
-	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
+	if (!ch34x_dev)
+		return -EINVAL;
 	if (!ch34x_dev->irq_num)
 		return 0;
 
@@ -317,8 +324,8 @@ static int ch34x_mphsi_gpio_get_direction(struct gpio_chip *chip,
 {
 	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 
-	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
-	CHECK_PARAM_RET(offset < ch34x_dev->gpio_num, -EINVAL);
+	if (!ch34x_dev || offset >= ch34x_dev->gpio_num)
+		return -EINVAL;
 
 	return ch34x_dev->gpio_pins[offset]->mode == GPIO_MODE_IN;
 }
@@ -330,11 +337,12 @@ static int ch34x_mphsi_gpio_set_direction(struct gpio_chip *chip,
 {
 	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 	u8 ienable = 0x00, idirout = 0x00, idataout = 0x00;
-	u8 gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
+	u8 gpioindex;
 
-	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
-	CHECK_PARAM_RET(offset < ch34x_dev->gpio_num, -EINVAL);
+	if (!ch34x_dev || offset >= ch34x_dev->gpio_num)
+		return -EINVAL;
 
+	gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
 	ch34x_dev->gpio_pins[offset]->mode = input ? GPIO_MODE_IN :
 						     GPIO_MODE_OUT;
 
@@ -368,12 +376,13 @@ static int ch34x_mphsi_gpio_get(struct gpio_chip *chip, unsigned offset)
 	u8 cfg_data[CH347_GPIO_CNT] = { 0 };
 	u8 idir;
 	u8 idata;
-	u8 gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
+	u8 gpioindex;
 	int retval;
 
-	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
-	CHECK_PARAM_RET(offset < ch34x_dev->gpio_num, -EINVAL);
+	if (!ch34x_dev || offset >= ch34x_dev->gpio_num)
+		return -EINVAL;
 
+	gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
 	retval = ch347gpio_get(ch34x_dev, cfg_data, &idir, &idata);
 	if (retval)
 		return retval;
@@ -393,16 +402,17 @@ static void ch34x_mphsi_gpio_set(struct gpio_chip *chip, unsigned offset,
 {
 	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 	u8 ienable = 0x00, idirout = 0x00, idataout = 0x00;
-	u8 gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
+	u8 gpioindex;
 
+	if (!ch34x_dev || offset >= ch34x_dev->gpio_num) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
-	CHECK_PARAM_RET(offset < ch34x_dev->gpio_num, -EINVAL);
+		return -EINVAL;
 #else
-	CHECK_PARAM(ch34x_dev);
-	CHECK_PARAM(offset < ch34x_dev->gpio_num);
+		return;
 #endif
+	}
 
+	gpioindex = ch34x_dev->gpio_pins[offset]->gpioindex;
 	ienable = 1 << gpioindex;
 	idirout = 1 << gpioindex;
 	if (value)
@@ -420,8 +430,8 @@ static int ch34x_gpio_to_irq(struct gpio_chip *chip, unsigned offset)
 	struct ch34x_device *ch34x_dev = gpiochip_get_data(chip);
 	int irq;
 
-	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
-	CHECK_PARAM_RET(offset < ch34x_dev->gpio_num, -EINVAL);
+	if (!ch34x_dev || offset >= ch34x_dev->gpio_num)
+		return -EINVAL;
 
 	irq = ch34x_dev->gpio_irq_map[offset];
 	if (irq < 0 || irq >= ch34x_dev->irq_num)

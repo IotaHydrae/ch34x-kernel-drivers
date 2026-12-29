@@ -194,7 +194,9 @@ int ch34x_usb_transfer(struct ch34x_device *ch34x_dev, u8 ch, int out_len,
 	unsigned long flags;
 	int timeout;
 	bool i2cmode = false;
-	CHECK_PARAM_RET(ch34x_dev, -EINVAL);
+
+	if (!ch34x_dev)
+		return -EINVAL;
 
 	if (READ_ONCE(ch34x_dev->disconnecting))
 		return -ENODEV;
@@ -384,8 +386,11 @@ static void ch34x_usb_complete_intr_urb(struct urb *urb)
 	int i;
 	int gpiocount;
 
-	CHECK_PARAM(urb);
-	CHECK_PARAM(ch34x_dev = urb->context);
+	if (!urb)
+		return;
+	ch34x_dev = urb->context;
+	if (!ch34x_dev)
+		return;
 
 	if (!urb->status && (ch34x_dev->chiptype == CHIP_CH347F ||
 			     ch34x_dev->chiptype == CHIP_CH347T)) {
@@ -442,7 +447,8 @@ static void ch34x_usb_free_device(struct ch34x_device *ch34x_dev)
 {
 	int i;
 
-	CHECK_PARAM(ch34x_dev);
+	if (!ch34x_dev)
+		return;
 
 	if (ch34x_dev->bulkout_buf)
 		kfree(ch34x_dev->bulkout_buf);
@@ -881,7 +887,7 @@ static void __exit ch34x_exit(void)
 module_init(ch34x_init);
 module_exit(ch34x_exit);
 
-MODULE_AUTHOR(DRIVER_AUTHOR);
-MODULE_DESCRIPTION(DRIVER_DESC);
-MODULE_VERSION(VERSION_DESC);
+MODULE_AUTHOR("WCH");
+MODULE_DESCRIPTION("CH347F USB to SPI/I2C/GPIO MFD driver");
+MODULE_VERSION("V1.7 On 2026.09");
 MODULE_LICENSE("GPL");

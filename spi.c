@@ -846,9 +846,8 @@ static int ch34x_spi_transfer_one(struct ch34x_device *ch34x_dev,
 {
 	int result;
 
-	CHECK_PARAM_RET(ch34x_dev, -EIO);
-	CHECK_PARAM_RET(spi, -EIO)
-	CHECK_PARAM_RET(t, -EIO);
+	if (!ch34x_dev || !spi || !t)
+		return -EIO;
 
 	if (ch34x_dev->chiptype == CHIP_CH341) {
 		if (spi->mode & SPI_MODE_3) {

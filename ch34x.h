@@ -20,21 +20,9 @@
 
 #define CH34X_USBDEV (&(ch34x_dev->intf->dev))
 
-#define DRIVER_AUTHOR "WCH"
-#define DRIVER_DESC "CH347F USB to SPI/I2C/GPIO MFD driver"
-#define VERSION_DESC "V1.7 On 2026.09"
-
 #define CH34X_GPIO_CELL "ch34x-gpio"
 #define CH34X_SPI_CELL "ch34x-spi"
 #define CH34X_I2C_CELL "ch34x-i2c"
-
-/* Check for condition and return with or without err code if it fails */
-#define CHECK_PARAM_RET(cond, err) \
-	if (!(cond))               \
-		return err;
-#define CHECK_PARAM(cond) \
-	if (!(cond))      \
-		return;
 
 #define MAX_BUFFER_LENGTH (64 * 1024)
 
